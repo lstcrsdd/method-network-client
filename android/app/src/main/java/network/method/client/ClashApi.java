@@ -74,6 +74,11 @@ final class ClashApi {
         }
     }
 
+    /** Перепроверить участников urltest и дать ядру выбрать живой маршрут. */
+    void refreshGroup(String group, int timeoutMs) throws Exception {
+        request("GET", "/group/" + enc(group) + "/delay?timeout=" + timeoutMs, null);
+    }
+
     /**
      * Оборвать живые соединения полосы.
      *

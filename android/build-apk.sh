@@ -22,8 +22,8 @@ done
 #
 # versionCode — целое, которое Android сравнивает при обновлении: меньше или
 # равно установленному, и обновление не поставится. versionName видит человек.
-VERSION_CODE="${METHOD_VERSION_CODE:-8}"
-VERSION_NAME="${METHOD_VERSION_NAME:-0.2.4}"
+VERSION_CODE="${METHOD_VERSION_CODE:-11}"
+VERSION_NAME="${METHOD_VERSION_NAME:-1.0.1}"
 
 SRCROOT="/tmp/method-client-android-src"
 rm -rf "$SRCROOT"

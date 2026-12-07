@@ -80,6 +80,39 @@ final class Store {
         }
     }
 
+    String selectedProfileKey() {
+        return prefs.getString(KEY_SELECTED, "");
+    }
+
+    void selectProfile(String key) {
+        prefs.edit().putString(KEY_SELECTED, key).apply();
+    }
+
+    // Порядок полей parameters задаёт сериализатор ServerProfile. Имя и метки
+    // могут поменяться при обновлении подписки без изменения самого соединения.
+    static String profileKey(JSONObject profile) throws Exception {
+        JSONArray identity = new JSONArray()
+                .put(profile.getString("protocol")).put(profile.getString("host"))
+                .put(profile.getInt("port")).put(profile.getJSONObject("parameters"));
+        byte[] digest = java.security.MessageDigest.getInstance("SHA-256").digest(
+                identity.toString().getBytes(java.nio.charset.StandardCharsets.UTF_8));
+        return android.util.Base64.encodeToString(digest, android.util.Base64.NO_WRAP);
+    }
+
+    String connectionProfilesJson() throws Exception {
+        String profiles = profilesJson();
+        String selected = selectedProfileKey();
+        if (selected.isEmpty()) return profiles;
+        JSONArray all = new JSONArray(profiles);
+        for (int i = 0; i < all.length(); i++) {
+            JSONObject profile = all.getJSONObject(i);
+            if (selected.equals(profileKey(profile))) {
+                return new JSONArray().put(profile).toString();
+            }
+        }
+        throw new IllegalStateException("Выбранный сервер исчез из списка. Откройте «Серверы» и выберите другой или включите автовыбор.");
+    }
+
     int profileCount() {
         try {
             return new JSONArray(profilesJson()).length();

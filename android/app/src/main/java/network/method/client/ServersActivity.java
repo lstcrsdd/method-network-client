@@ -143,7 +143,10 @@ public final class ServersActivity extends Activity {
         }
 
         try {
-            JSONObject inv = new JSONObject(MethodCore.inventory(store.profilesJson()));
+            String raw = store.profilesJson();
+            JSONArray profiles = new JSONArray(raw);
+            String selected = store.selectedProfileKey();
+            JSONObject inv = new JSONObject(MethodCore.inventory(raw));
             JSONArray axes = inv.getJSONArray("axes");
             int alive = 0;
             for (int i = 0; i < axes.length(); i++) {
@@ -162,8 +165,12 @@ public final class ServersActivity extends Activity {
             }
             if (sources.length() > 0) column.addView(divider());
 
+            TextView automatic = button(selected.isEmpty() ? "Автовыбор включён" : "Включить автовыбор",
+                    selected.isEmpty() ? Ui.ACCENT : Ui.TEXT, v -> chooseServer(""));
+            automatic.setSelected(selected.isEmpty());
+            column.addView(automatic);
             for (int i = 0; i < axes.length(); i++) {
-                column.addView(axisCard(axes.getJSONObject(i)));
+                column.addView(axisCard(axes.getJSONObject(i), profiles, selected));
             }
         } catch (Throwable t) {
             Log.e(TAG, "опись не читается: " + t);
@@ -322,7 +329,7 @@ public final class ServersActivity extends Activity {
         }
     }
 
-    private View axisCard(JSONObject axis) throws Exception {
+    private View axisCard(JSONObject axis, JSONArray profiles, String selected) throws Exception {
         JSONArray nodes = axis.getJSONArray("nodes");
         boolean has = nodes.length() > 0;
         // Ось, по которой трафик идёт ПРЯМО СЕЙЧАС. Без этого экран показывает
@@ -366,7 +373,9 @@ public final class ServersActivity extends Activity {
         card.addView(head);
 
         for (int i = 0; i < nodes.length(); i++) {
-            card.addView(nodeRow(nodes.getJSONObject(i)));
+            JSONObject node = nodes.getJSONObject(i);
+            String key = Store.profileKey(profiles.getJSONObject(node.getInt("profileIndex")));
+            card.addView(nodeRow(node, key, key.equals(selected)));
         }
 
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
@@ -376,12 +385,23 @@ public final class ServersActivity extends Activity {
         return card;
     }
 
-    private View nodeRow(JSONObject node) throws Exception {
+    private void chooseServer(String key) {
+        store.selectProfile(key);
+        android.widget.Toast.makeText(this, "Выбор сохранён для следующего подключения",
+                android.widget.Toast.LENGTH_SHORT).show();
+        rebuild();
+    }
+
+    private View nodeRow(JSONObject node, String key, boolean selected) throws Exception {
         LinearLayout box = new LinearLayout(this);
         box.setOrientation(LinearLayout.VERTICAL);
         box.setPadding(0, Ui.dp(this, 12), 0, 0);
 
         TextView name = new TextView(this);
+        box.setFocusable(true);
+        box.setSelected(selected);
+        box.setMinimumHeight(Ui.dp(this, 48));
+        box.setOnClickListener(v -> chooseServer(key));
         name.setText(node.getString("name"));
         Ui.body(name);
         name.setSingleLine(true);
@@ -401,7 +421,7 @@ public final class ServersActivity extends Activity {
             meta_text = protocol + " · " + meta_text;
         }
         TextView meta = new TextView(this);
-        meta.setText(meta_text);
+        meta.setText(selected ? "Выбран · " + meta_text : meta_text);
         Ui.label(meta);
         meta.setTypeface(Ui.MONO);
         meta.setPadding(0, Ui.dp(this, 2), 0, 0);

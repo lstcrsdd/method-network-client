@@ -88,7 +88,9 @@ final class LaneOrchestrator {
     private long ticks;
     private boolean decided;
     /** Сколько кругов подряд молчит действующий путь. См. rescueFromDeadAxis. */
+    private String failedAxis;
     private int deadStreak;
+    private long nextGroupCheckMs;
 
     interface Listener {
         /** Что сделала автоматика и почему. Без объяснения она читается как своеволие. */
@@ -339,14 +341,29 @@ final class LaneOrchestrator {
         if (currentTag != null) {
             JSONObject axisGroup = proxies.optJSONObject(currentTag);
             if (axisGroup != null) {
+                JSONArray members = axisGroup.optJSONArray("all");
+                // Проба оси идёт через текущий узел. При его отказе просим
+                // urltest пересмотреть состав сейчас, до очередного цикла ядра.
+                if (silent.contains(currentTag) && members != null && members.length() > 1
+                        && now >= nextGroupCheckMs) {
+                    nextGroupCheckMs = now + 30_000;
+                    String failedGroup = currentTag;
+                    probePool.execute(() -> {
+                        try {
+                            api.refreshGroup(failedGroup, PROBE_TIMEOUT_MS);
+                        } catch (Exception e) {
+                            Log.i(TAG, "не удалось перепроверить " + failedGroup + ": " + e);
+                        }
+                    });
+                }
                 String chosenRoute = axisGroup.optString("now", "");
                 if (!chosenRoute.isEmpty()) routeTag = chosenRoute;
             }
         }
         listener.onNode(routeTag);
 
-        rescueFromDeadAxis(currentTag, silent, axes);
-        applyDecisions(engine.reconcile(now));
+        boolean rescued = rescueFromDeadAxis(currentTag, silent, webLane);
+        applyDecisions(engine.reconcile(now), proxies, silent, rescued);
     }
 
     /**
@@ -364,31 +381,40 @@ final class LaneOrchestrator {
      * «Защищено», ПЯТЬ С ПОЛОВИНОЙ МИНУТ — ровно столько на живом телефоне
      * копился порог участия (замер 2026-08-24, 49 кругов вхолостую).
      *
-     * <p>Дребезга это не даёт: условие жёсткое — текущая ось молчит два круга
-     * подряд, а замена отвечает. Как только движок прогрелся и принял первое
-     * решение, спасение отключается: два механизма, независимо решающих
-     * «переключиться», и есть источник метаний.
+     * После двух неудачных проб подряд пробуем только разрешённую для этой
+     * полосы ось с успешным замером в том же круге. Это действует и после прогрева.
      */
-    private void rescueFromDeadAxis(String currentTag, List<String> silent, List<String> axes)
+    private boolean rescueFromDeadAxis(String currentTag, List<String> silent, JSONObject lane)
             throws Exception {
-        if (decided || currentTag == null) { deadStreak = 0; return; }
-        if (!silent.contains(currentTag)) { deadStreak = 0; return; }
-        if (++deadStreak < 2) return;
+        if (currentTag == null || !silent.contains(currentTag)) {
+            failedAxis = null;
+            deadStreak = 0;
+            return false;
+        }
+        if (!currentTag.equals(failedAxis)) {
+            failedAxis = currentTag;
+            deadStreak = 0;
+        }
+        if (++deadStreak < 2) return false;
 
         String alive = null;
-        for (String axis : axes) {
-            if (!silent.contains(axis) && axisByTag.containsKey(axis)) { alive = axis; break; }
+        JSONArray members = lane.optJSONArray("all");
+        for (int i = 0; members != null && i < members.length(); i++) {
+            String axis = members.optString(i);
+            if (axisByTag.containsKey(axis) && !silent.contains(axis)) {
+                alive = axis;
+                break;
+            }
         }
         if (alive == null) {
             // Молчат все. Переставлять некуда, и молчать об этом нельзя:
             // человек обязан знать, что защиты сейчас нет ни по одному пути.
             Log.w(TAG, "молчат все способы пройти — переставлять некуда");
             listener.onDecision("ни один способ пройти не отвечает — проверьте сеть");
-            return;
+            return false;
         }
         if (api.select(DEFAULT_LANE, alive)) {
             deadStreak = 0;
-            everApplied.add(DEFAULT_LANE);
             announced.add(DEFAULT_LANE);
             Integer handle = axisByTag.get(alive);
             Integer laneHandle = laneByTag.get(DEFAULT_LANE);
@@ -397,7 +423,9 @@ final class LaneOrchestrator {
                     + humanAxis(alive.substring(3)) + "»";
             Log.w(TAG, text);
             listener.onDecision(text);
+            return true;
         }
+        return false;
     }
 
     private void createEngine(List<String> axes, List<String> lanes) throws Exception {
@@ -420,20 +448,24 @@ final class LaneOrchestrator {
         Log.i(TAG, "контур запущен: осей " + axes.size() + ", полос " + laneByTag.size());
     }
 
-    private void applyDecisions(JSONObject decision) throws Exception {
+    private void applyDecisions(JSONObject decision, JSONObject proxies, List<String> silent, boolean rescued) throws Exception {
         JSONArray actions = decision.optJSONArray("actions");
         if (actions == null) return;
 
         for (int i = 0; i < actions.length(); i++) {
             JSONObject a = actions.getJSONObject(i);
             String laneTag = tagByLane.get(a.optInt("lane", -1));
-            if (laneTag == null) continue;
+            if (laneTag == null || (rescued && DEFAULT_LANE.equals(laneTag))) continue;
 
             int routeHandle = a.optInt("route", -1);
             String axisTag = tagByAxis.get(routeHandle);
             String text = a.optString("text", "");
 
+            if (silent.contains(axisTag)) continue;
             if (axisTag == null) {
+                JSONObject lane = proxies.optJSONObject(laneTag);
+                String active = lane == null ? "" : lane.optString("now");
+                if (axisByTag.containsKey(active) && !silent.contains(active)) continue;
                 // Кандидатов нет. На ХОЛОДНОМ СТАРТЕ это не отказ: движок ещё
                 // ничего не измерил, и ответ у него тот же, что при настоящем
                 // отказе, а смысл противоположный. Переводить это в блокировку

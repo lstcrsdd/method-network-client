@@ -356,18 +356,20 @@ final class LibboxRunner {
     private Object interfaceListener;
     private android.net.ConnectivityManager.NetworkCallback networkCallback;
     /** Что мы в последний раз сказали ядру. Чтобы не повторять одно и то же. */
-    private String reportedInterface = "";
+    private String reportedInterface;
     private java.util.concurrent.ScheduledExecutorService interfaceWatch;
 
     private void startDefaultInterfaceMonitor(Object listener) throws Exception {
-        interfaceListener = listener;
+        stopDefaultInterfaceMonitor();
+        synchronized (this) {
+            interfaceListener = listener;
+        }
         reportDefaultInterface(defaultPhysicalInterface());
 
         android.net.ConnectivityManager cm =
                 service.getSystemService(android.net.ConnectivityManager.class);
         if (cm == null || listener == null) return;
 
-        stopDefaultInterfaceMonitor();
         networkCallback = new android.net.ConnectivityManager.NetworkCallback() {
             @Override
             public void onAvailable(android.net.Network network) {
@@ -428,6 +430,10 @@ final class LibboxRunner {
     }
 
     private void stopDefaultInterfaceMonitor() {
+        synchronized (this) {
+            interfaceListener = null;
+            reportedInterface = null;
+        }
         stopInterfaceWatch();
         if (networkCallback == null) return;
         Log.i(TAG, "слежение за сетью снято");
@@ -479,21 +485,21 @@ final class LibboxRunner {
      * секунды, и без этого журнал превратился бы в ленту одинаковых строк, в
      * которой настоящий переезд не найти.
      */
-    private void reportDefaultInterface(java.net.NetworkInterface nif) throws Exception {
+    private synchronized void reportDefaultInterface(java.net.NetworkInterface nif) throws Exception {
         Object listener = interfaceListener;
         if (listener == null) return;
         String key = nif == null ? "" : nif.getName() + "/" + nif.getIndex();
         if (key.equals(reportedInterface)) return;
-        reportedInterface = key;
         Method update = listener.getClass().getMethod(
                 "updateDefaultInterface", String.class, Integer.TYPE, Boolean.TYPE, Boolean.TYPE);
         if (nif == null) {
             Log.w(TAG, "выхода наружу нет");
             update.invoke(listener, "", -1, false, false);
-            return;
+        } else {
+            Log.i(TAG, "выход наружу: " + nif.getName() + " (" + nif.getIndex() + ")");
+            update.invoke(listener, nif.getName(), nif.getIndex(), false, false);
         }
-        Log.i(TAG, "выход наружу: " + nif.getName() + " (" + nif.getIndex() + ")");
-        update.invoke(listener, nif.getName(), nif.getIndex(), false, false);
+        reportedInterface = key;
     }
 
     private static java.net.NetworkInterface defaultPhysicalInterface() throws Exception {

@@ -396,10 +396,10 @@ public final class MethodVpnService extends VpnService {
             throw new IllegalStateException("общий слой недоступен: библиотека не загрузилась");
         }
         Store store = new Store(this);
-        String profiles = store.profilesJson();
         if (store.profileCount() == 0) {
             throw new IllegalStateException("серверов нет: добавьте ссылку или подписку");
         }
+        String profiles = store.connectionProfilesJson();
         // Секрет локального API — случайный на установку. Раньше в клиентах
         // стояла вкомпилированная строка, одинаковая у всех: право переключать
         // маршруты и видеть список соединений было у любого приложения,

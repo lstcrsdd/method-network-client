@@ -74,8 +74,13 @@ pub struct LanePolicy {
 impl LanePolicy {
     /// Заводская политика: весь трафик в туннель, локальная сеть мимо.
     pub fn factory() -> Self {
+        Self::factory_with_min_axes(2)
+    }
+
+    /// Минимум для основной полосы. Android допускает подписку из одного транспорта.
+    pub fn factory_with_min_axes(min_axes: usize) -> Self {
         let mut web = Lane::new("web", "Весь трафик");
-        web.min_axes = 2;
+        web.min_axes = min_axes;
         let mut lan = Lane::new("lan", "Локальная сеть");
         lan.allows_direct = true;
         lan.justification = Some("Принтеры, NAS и шлюз в домашней сети".into());
@@ -399,6 +404,13 @@ mod tests {
                 have: 1
             })
         );
+    }
+
+    #[test]
+    fn single_transport_factory_requires_one_tunnel_axis() {
+        let policy = LanePolicy::factory_with_min_axes(1);
+        assert!(policy.validate(&axes(1)).is_ok());
+        assert!(policy.validate(&axes(0)).is_err());
     }
 
     #[test]

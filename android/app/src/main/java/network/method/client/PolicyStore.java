@@ -76,7 +76,7 @@ final class PolicyStore {
 
         JSONObject web = new JSONObject()
                 .put("id", "web").put("title", "Весь трафик")
-                .put("allowsDirect", false).put("minAxes", 2);
+                .put("allowsDirect", false).put("minAxes", 1);
         JSONObject lan = new JSONObject()
                 .put("id", "lan").put("title", "Локальная сеть")
                 .put("allowsDirect", true)

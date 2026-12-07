@@ -128,7 +128,7 @@ pub extern "system" fn Java_network_method_client_MethodCore_buildLanes(
             .map_err(|e| format!("профили не разбираются: {e}"))?;
 
         let policy = if policy_raw.trim().is_empty() {
-            method_config::policy::LanePolicy::factory()
+            method_config::policy::LanePolicy::factory_with_min_axes(1)
         } else {
             serde_json::from_str::<method_config::stored::StoredPolicy>(&policy_raw)
                 .map_err(|e| format!("политика не разбирается: {e}"))?
@@ -178,7 +178,7 @@ pub extern "system" fn Java_network_method_client_MethodCore_policyReport(
         let profiles_raw = take(env, &profiles_json)?;
 
         let policy = if policy_raw.trim().is_empty() {
-            method_config::policy::LanePolicy::factory()
+            method_config::policy::LanePolicy::factory_with_min_axes(1)
         } else {
             serde_json::from_str::<method_config::stored::StoredPolicy>(&policy_raw)
                 .map_err(|e| format!("политика не разбирается: {e}"))?
@@ -223,7 +223,7 @@ pub extern "system" fn Java_network_method_client_MethodCore_policyReport(
 /// пришлось бы вывести заново из протокола и транспорта — и разойтись с
 /// остальными платформами на первой же новинке вроде gRPC.
 ///
-/// Наружу: `{"axes":[{"key","human","nodes":[{"name","host","port","protocol"}]}],
+/// Наружу: `{"axes":[{"key","human","nodes":[{"profileIndex","name","host","port","protocol"}]}],
 ///           "total":N}`.
 #[no_mangle]
 pub extern "system" fn Java_network_method_client_MethodCore_inventory(
@@ -244,9 +244,11 @@ pub extern "system" fn Java_network_method_client_MethodCore_inventory(
         for axis in method_config::lanes::EvasionAxis::ALL {
             let nodes: Vec<serde_json::Value> = profiles
                 .iter()
-                .filter(|p| method_config::lanes::EvasionAxis::of(p) == axis)
-                .map(|p| {
+                .enumerate()
+                .filter(|(_, p)| method_config::lanes::EvasionAxis::of(p) == axis)
+                .map(|(index, p)| {
                     serde_json::json!({
+                        "profileIndex": index,
                         "name": p.name,
                         "host": p.host,
                         "port": p.port,
