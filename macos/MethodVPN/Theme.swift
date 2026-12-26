@@ -190,7 +190,7 @@ private struct PulseRing: View {
             .strokeBorder(tint.opacity(opacity), lineWidth: delay == 0 ? 1 : 0.5)
             .scaleEffect(scale)
             .onAppear { animate() }
-            .onChange(of: delay) { _ in animate() }
+            .onChange(of: delay) { animate() }
     }
 
     private func animate() {

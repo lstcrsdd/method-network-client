@@ -20,6 +20,7 @@ set -eu
 here=$(cd "$(dirname "$0")" && pwd)
 root=$(cd "$here/.." && pwd)
 out="$root/build"
+target="${CARGO_TARGET_DIR:-$root/target}"
 
 ARM=aarch64-apple-darwin
 INTEL=x86_64-apple-darwin
@@ -68,14 +69,14 @@ export CARGO_ENCODED_RUSTFLAGS="$encoded"
 
 echo "── сборка $ARM ──"
 cargo build -p method-core-ffi --release --target "$ARM"
-arm_lib="$root/target/$ARM/release/$LIB"
+arm_lib="$target/$ARM/release/$LIB"
 [ -f "$arm_lib" ] || { echo "не собралось: $arm_lib" >&2; exit 1; }
 
 intel_lib=""
 if [ "$have_intel" = 1 ]; then
     echo "── сборка $INTEL ──"
     cargo build -p method-core-ffi --release --target "$INTEL"
-    intel_lib="$root/target/$INTEL/release/$LIB"
+    intel_lib="$target/$INTEL/release/$LIB"
     [ -f "$intel_lib" ] || { echo "не собралось: $intel_lib" >&2; exit 1; }
 fi
 

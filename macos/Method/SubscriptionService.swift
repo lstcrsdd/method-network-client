@@ -32,6 +32,7 @@ enum SubscriptionService {
     }
 
     enum FetchError: Error, LocalizedError {
+        case tooLarge
         case network(String)
         case empty
         case unsupportedFormat(String)
@@ -42,6 +43,7 @@ enum SubscriptionService {
 
         var errorDescription: String? {
             switch self {
+            case .tooLarge:                 return "Размер подписки превышает 8 МБ"
             case .network(let m):           return "Не удалось загрузить подписку: \(m)"
             case .empty:                    return "Подписка пуста или ссылки не распознаны"
             case .unsupportedFormat(let f): return "Формат подписки (\(f)) пока не поддерживается"
@@ -63,11 +65,13 @@ enum SubscriptionService {
     static func fetch(_ url: URL) async throws -> FetchResult {
         var lastError: Error = FetchError.empty
         for ua in userAgentCandidates {
+            try Task.checkCancellation()
             do {
                 return try await fetchOnce(url, userAgent: ua)
             } catch let error as FetchError {
                 lastError = error
                 // Сообщение провайдера не зависит от UA — пробовать другой смысла нет.
+                if case .tooLarge = error { throw error }
                 if case .providerMessage = error { throw error }
             } catch {
                 lastError = error
@@ -93,7 +97,16 @@ enum SubscriptionService {
         let data: Data
         let http: HTTPURLResponse
         do {
-            let (d, response) = try await URLSession.shared.data(for: request)
+            let limit = 8 * 1024 * 1024
+            request.cachePolicy = .reloadIgnoringLocalCacheData
+            let (bytes, response) = try await URLSession.shared.bytes(for: request)
+            defer { bytes.task.cancel() }
+            guard response.expectedContentLength <= limit else { throw FetchError.tooLarge }
+            var d = Data()
+            for try await byte in bytes {
+                guard d.count < limit else { throw FetchError.tooLarge }
+                d.append(byte)
+            }
             guard let h = response as? HTTPURLResponse else { throw FetchError.network("нет ответа") }
             data = d; http = h
         } catch let error as FetchError {

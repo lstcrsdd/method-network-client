@@ -4,6 +4,11 @@ options:
   deploymentTarget:
     macOS: 13.0
 
+settings:
+  base:
+    SWIFT_VERSION: "5.0"
+    ALWAYS_SEARCH_USER_PATHS: NO
+
 targets:
   Method:
     type: application
@@ -66,8 +71,8 @@ targets:
       # Номер сборки — отдельное монотонное целое; пустой CFBundleVersion
       # означает для macOS «версии нет», и две разные сборки одного 1.0.0
       # неразличимы ни для launchd, ни для будущего апдейтера.
-      MARKETING_VERSION: "1.0.0"
-      CURRENT_PROJECT_VERSION: "7"
+      MARKETING_VERSION: "1.0.1"
+      CURRENT_PROJECT_VERSION: "8"
       # Только arm64. Встроенное ядро sing-box собрано под darwin-arm64, и
       # универсальный бандл на Intel-маке дал бы худший из исходов: приложение
       # запускается, а туннель молча не поднимается. Пусть лучше macOS честно
@@ -79,7 +84,8 @@ targets:
     preBuildScripts:
       - name: Build orchestrator core
         script: |
-          CORE="${SRCROOT}/../Core"
+          CORE="${SRCROOT}/../core"
+          export CARGO_TARGET_DIR="${CORE}/target/macos-release"
           if command -v cargo >/dev/null 2>&1; then
             # cd обязателен: cargo ищет Cargo.toml от текущего каталога, а
             # скрипты сборки Xcode запускаются из SRCROOT.
@@ -97,6 +103,7 @@ targets:
         basedOnDependencyAnalysis: false
     postBuildScripts:
       - name: Bundle Method helper + sing-box
+        basedOnDependencyAnalysis: false
         script: |
           APP="${TARGET_BUILD_DIR}/${WRAPPER_NAME}"
           DAEMON_DIR="${APP}/Contents/Library/LaunchDaemons"
@@ -134,8 +141,8 @@ targets:
       CODE_SIGN_STYLE: Manual
       # Демон едет внутри Method.app — версия должна совпадать с версией
       # приложения, иначе в комплекте окажется безымянный по версии бинарь.
-      MARKETING_VERSION: "1.0.0"
-      CURRENT_PROJECT_VERSION: "7"
+      MARKETING_VERSION: "1.0.1"
+      CURRENT_PROJECT_VERSION: "8"
 
 schemes:
   Method:

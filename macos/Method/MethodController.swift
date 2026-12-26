@@ -98,7 +98,8 @@ final class MethodController: ObservableObject {
     private var sessionTimer: Timer?
     private var sessionStartedAt: Date?
     private var trafficTimer: Timer?
-    private var lastTraffic: ClashAPIClient.TrafficSnapshot?
+    private var lastTraffic: (sample: ClashAPIClient.TrafficSnapshot, at: TimeInterval)?
+    private var trafficRequest: UUID?
     private var connectTask: Task<Void, Never>?
     private var recoveryTask: Task<Void, Never>?
     /// Номер восстановления. Нужен ровно для одного: снимать `recoveryTask`
@@ -496,9 +497,9 @@ final class MethodController: ObservableObject {
             // этом случае подключение молча не удавалось — на экране ничего,
             // причина только в журнале. Молчаливый отказ хуже честной ошибки:
             // человек жмёт кнопку снова и снова, а делать надо совсем другое.
-            let daemonReady = await self.daemon.isEnabled()
+            let daemonReady = self.daemon.isEnabled()
             if !daemonReady {
-                let why = await self.daemon.diagnoseAuthorization()
+                let why = self.daemon.diagnoseAuthorization()
                 self.connectAttemptStatus = nil
                 self.state = .error(why)
                 return
@@ -1251,6 +1252,7 @@ final class MethodController: ObservableObject {
     }
 
     private func startTrafficPolling() {
+        trafficRequest = nil
         lastTraffic = nil
         downloadSpeed = 0; uploadSpeed = 0
         downloadHistory = Array(repeating: 0, count: Self.historyLength)
@@ -1263,6 +1265,7 @@ final class MethodController: ObservableObject {
     }
 
     private func stopTrafficPolling() {
+        trafficRequest = nil
         trafficTimer?.invalidate(); trafficTimer = nil
         lastTraffic = nil
         downloadSpeed = 0; uploadSpeed = 0
@@ -1270,18 +1273,30 @@ final class MethodController: ObservableObject {
     }
 
     private func pollTraffic() async {
+        // Запрос может пережить тик таймера и даже смену туннеля.
+        guard trafficTimer != nil, trafficRequest == nil else { return }
+        let request = UUID()
+        trafficRequest = request
+        defer { if trafficRequest == request { trafficRequest = nil } }
         guard let snap = await ClashAPIClient.fetchTraffic(
             controller: Self.singBoxOptions.clashController,
             secret: Self.singBoxOptions.clashSecret
-        ) else { return }
-        defer { lastTraffic = snap }
-        guard let prev = lastTraffic else { return }
-        let dDown = max(0, snap.downloadTotal - prev.downloadTotal)
-        let dUp = max(0, snap.uploadTotal - prev.uploadTotal)
-        downloadSpeed = Double(dDown)
-        uploadSpeed = Double(dUp)
+        ), trafficRequest == request else { return }
+        let now = ProcessInfo.processInfo.systemUptime
+        defer { lastTraffic = (snap, now) }
+        guard let prev = lastTraffic, now > prev.at else { return }
+        guard snap.downloadTotal >= prev.sample.downloadTotal,
+              snap.uploadTotal >= prev.sample.uploadTotal else {
+            downloadSpeed = 0
+            uploadSpeed = 0
+            downloadHistory = Array(repeating: 0, count: Self.historyLength)
+            return
+        }
+        let elapsed = now - prev.at
+        downloadSpeed = Double(snap.downloadTotal - prev.sample.downloadTotal) / elapsed
+        uploadSpeed = Double(snap.uploadTotal - prev.sample.uploadTotal) / elapsed
         var h = downloadHistory
-        h.append(Double(dDown))
+        h.append(downloadSpeed)
         if h.count > Self.historyLength { h.removeFirst(h.count - Self.historyLength) }
         downloadHistory = h
     }

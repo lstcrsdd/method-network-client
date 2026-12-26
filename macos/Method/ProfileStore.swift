@@ -39,11 +39,11 @@ enum ProfileStorage {
             if SecretStore.lastOpenUsedLegacyKey { saveProfiles(profiles) }
             return profiles
         }
+        guard !FileManager.default.fileExists(atPath: profilesURL.path) else { return [] }
         // Перенос со старого открытого формата.
         guard let legacy = try? Data(contentsOf: legacyProfilesURL) else { return [] }
         let profiles = decodeProfiles(legacy)
-        if !profiles.isEmpty {
-            saveProfiles(profiles)
+        if !profiles.isEmpty, saveProfiles(profiles) {
             shred(legacyProfilesURL)
             os_log("Профили перенесены в зашифрованное хранилище: %d",
                    log: log, type: .default, profiles.count)
@@ -60,9 +60,10 @@ enum ProfileStorage {
         return []
     }
 
-    static func saveProfiles(_ profiles: [StoredProfile]) {
-        guard let data = try? JSONEncoder().encode(profiles) else { return }
-        writeSealed(data, to: profilesURL)
+    @discardableResult
+    static func saveProfiles(_ profiles: [StoredProfile]) -> Bool {
+        guard let data = try? JSONEncoder().encode(profiles) else { return false }
+        return writeSealed(data, to: profilesURL)
     }
 
     // MARK: - Подписки
@@ -73,18 +74,20 @@ enum ProfileStorage {
             if SecretStore.lastOpenUsedLegacyKey { saveSubscriptions(decoded) }
             return decoded
         }
-        guard let legacy = try? Data(contentsOf: legacySubscriptionsURL),
+        guard !FileManager.default.fileExists(atPath: subscriptionsURL.path),
+              let legacy = try? Data(contentsOf: legacySubscriptionsURL),
               let decoded = try? JSONDecoder().decode([Subscription].self, from: legacy) else { return [] }
-        saveSubscriptions(decoded)
+        guard saveSubscriptions(decoded) else { return decoded }
         shred(legacySubscriptionsURL)
         os_log("Подписки перенесены в зашифрованное хранилище: %d",
                log: log, type: .default, decoded.count)
         return decoded
     }
 
-    static func saveSubscriptions(_ subs: [Subscription]) {
-        guard let data = try? JSONEncoder().encode(subs) else { return }
-        writeSealed(data, to: subscriptionsURL)
+    @discardableResult
+    static func saveSubscriptions(_ subs: [Subscription]) -> Bool {
+        guard let data = try? JSONEncoder().encode(subs) else { return false }
+        return writeSealed(data, to: subscriptionsURL)
     }
 
     // MARK: - Чтение и запись
@@ -104,7 +107,7 @@ enum ProfileStorage {
         }
     }
 
-    private static func writeSealed(_ data: Data, to url: URL) {
+    private static func writeSealed(_ data: Data, to url: URL) -> Bool {
         do {
             let sealed = try SecretStore.seal(data)
             try sealed.write(to: url, options: .atomic)
@@ -116,10 +119,12 @@ enum ProfileStorage {
             values.isExcludedFromBackup = true
             var mutable = url
             try? mutable.setResourceValues(values)
+            return true
         } catch {
             os_log("Не удалось сохранить %{public}@: %{public}@",
                    log: log, type: .error, url.lastPathComponent,
                    error.localizedDescription)
+            return false
         }
     }
 

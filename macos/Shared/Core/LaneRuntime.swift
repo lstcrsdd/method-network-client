@@ -1,5 +1,25 @@
 import Foundation
 
+/// Управляющий API локален. Не передаём его запросы системному прокси,
+/// не сохраняем ответы со списком соединений и не следуем перенаправлениям.
+final class LocalAPITransport: NSObject, URLSessionTaskDelegate {
+    static let session: URLSession = {
+        let config = URLSessionConfiguration.ephemeral
+        config.connectionProxyDictionary = [:]
+        config.urlCache = nil
+        config.httpShouldSetCookies = false
+        config.requestCachePolicy = .reloadIgnoringLocalCacheData
+        return URLSession(configuration: config, delegate: LocalAPITransport(), delegateQueue: nil)
+    }()
+
+    func urlSession(_ session: URLSession, task: URLSessionTask,
+                    willPerformHTTPRedirection response: HTTPURLResponse,
+                    newRequest request: URLRequest,
+                    completionHandler: @escaping (URLRequest?) -> Void) {
+        completionHandler(nil)
+    }
+}
+
 /// Управление полосами на ЖИВОМ ядре через его локальный API.
 ///
 /// Это второй ярус конструкции. Первый — `LaneConfigBuilder` — описывает,
@@ -44,9 +64,9 @@ public actor LaneRuntime {
     private let endpoint: Endpoint
     private let session: URLSession
 
-    public init(endpoint: Endpoint, session: URLSession = .shared) {
+    public init(endpoint: Endpoint, session: URLSession? = nil) {
         self.endpoint = endpoint
-        self.session = session
+        self.session = session ?? LocalAPITransport.session
     }
 
     // MARK: - Чтение
