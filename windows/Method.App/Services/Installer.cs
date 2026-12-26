@@ -222,7 +222,9 @@ public static class Installer
             RemoveFirewallRules();
 
             TryDelete(AppPaths.ProgramDataDir);
-            TryDelete(InstallDir);
+            // Установленные файлы учтены в журнале Inno. В выбранной
+            // папке могут быть и пользовательские данные.
+            if (string.IsNullOrWhiteSpace(dir)) RemoveStandaloneFiles();
 
             Log.Write("удаление закончено");
             return new InstallOutcome(true, null);
@@ -275,19 +277,8 @@ public static class Installer
         TunLifecycle.KillOrphanEngine(Log.Write);
     }
 
-    /// <summary>
-    /// Переносит приложение целиком, а не один исполняемый файл.
-    ///
-    /// <para>Копировать только exe нельзя, и это стоило разбора: у сборки, собранной
-    /// не в один файл, рядом лежат две сотни библиотек. Одинокий exe в каталоге
-    /// установки не стартует вовсе — служба поднимает его, он умирает мгновенно, и
-    /// журнала после себя не оставляет, потому что не успевает дойти до первой
-    /// строки. Со стороны это выглядит как «установка прошла, но ничего не
-    /// работает».</para>
-    ///
-    /// <para>Для сборки в один файл копирование каталога обходится тем же одним
-    /// файлом, поэтому отдельного случая не нужно.</para>
-    /// </summary>
+    // Автономный выпуск состоит из EXE и библиотеки ядра. Не переносим
+    // содержимое Загрузок вместе с запущенным оттуда приложением.
     private static void CopyApplication()
     {
         var source = Environment.ProcessPath
@@ -296,7 +287,7 @@ public static class Installer
         var sourceDir = Path.GetDirectoryName(source)
                         ?? throw new InvalidOperationException("не удалось определить свой каталог");
 
-        if (string.Equals(Path.GetFullPath(sourceDir), Path.GetFullPath(InstallDir),
+        if (string.Equals(Path.TrimEndingDirectorySeparator(sourceDir), Path.TrimEndingDirectorySeparator(InstallDir),
                 StringComparison.OrdinalIgnoreCase))
         {
             Log.Write("запущены уже из каталога установки, копировать нечего");
@@ -307,28 +298,24 @@ public static class Installer
         var problem = SecureDirectory.Harden(InstallDir);
         if (problem is not null) Log.Write($"права каталога установки: {problem}");
 
-        var count = CopyDirectory(sourceDir, InstallDir);
-        Log.Write($"перенесено файлов: {count} → {InstallDir}");
-
-        if (!File.Exists(InstalledExe))
-            throw new FileNotFoundException($"после копирования нет {InstalledExe}");
+        File.Copy(source, InstalledExe, overwrite: true);
+        var core = Path.Combine(sourceDir, "method_core_ffi.dll");
+        if (File.Exists(core))
+            File.Copy(core, Path.Combine(InstallDir, "method_core_ffi.dll"), overwrite: true);
     }
 
-    private static int CopyDirectory(string from, string to)
+    private static void RemoveStandaloneFiles()
     {
-        Directory.CreateDirectory(to);
-        var count = 0;
-
-        foreach (var file in Directory.EnumerateFiles(from))
+        foreach (var name in new[] { "Method.exe", "method_core_ffi.dll" })
         {
-            File.Copy(file, Path.Combine(to, Path.GetFileName(file)), overwrite: true);
-            count++;
+            var file = Path.Combine(InstallDir, name);
+            try { File.Delete(file); }
+            catch (Exception e) { Log.Write($"файл {file} не удалён: {e.Message}"); }
         }
-
-        foreach (var directory in Directory.EnumerateDirectories(from))
-            count += CopyDirectory(directory, Path.Combine(to, Path.GetFileName(directory)));
-
-        return count;
+        // Самостоятельно запущенный EXE может быть ещё занят.
+        try { Directory.Delete(InstallDir, recursive: false); }
+        catch (IOException) { /* оставляем непустой каталог */ }
+        catch (UnauthorizedAccessException e) { Log.Write(e.Message); }
     }
 
     /// <summary>Дождаться, пока привилегированная часть отзовётся по каналу.</summary>

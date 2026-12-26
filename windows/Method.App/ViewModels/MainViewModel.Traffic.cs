@@ -6,6 +6,7 @@
 // Foundation, either version 3 of the License, or (at your option) any later
 // version. See LICENSE for details.
 
+using System.Diagnostics;
 using System.Globalization;
 using Avalonia.Threading;
 using CommunityToolkit.Mvvm.ComponentModel;
@@ -24,12 +25,18 @@ namespace Method.App.ViewModels;
 /// </summary>
 public sealed partial class MainViewModel
 {
-    private static readonly HttpClient TrafficHttp = DirectHttp.Create(TimeSpan.FromSeconds(4));
+    private static readonly HttpClient TrafficHttp = new(new SocketsHttpHandler
+    {
+        UseProxy = false,
+        AllowAutoRedirect = false,
+        UseCookies = false
+    }) { Timeout = TimeSpan.FromSeconds(4) };
 
     private ClashApiClient? _clash;
     private DispatcherTimer? _trafficTimer;
     private TrafficTotals? _previousTotals;
-    private DateTimeOffset _previousAt;
+    private long _previousAt;
+    private ClashApiClient? _pollInFlight;
     private long _sessionStartDown;
     private long _sessionStartUp;
 
@@ -139,12 +146,23 @@ public sealed partial class MainViewModel
 
     private async Task PollTrafficAsync()
     {
-        if (_clash is null) return;
+        // Таймер срабатывает чаще тайм-аута HTTP. Один запрос на сессию,
+        // запоздавший ответ после смены сервера не меняет новые счётчики.
+        var client = _clash;
+        if (client is null || ReferenceEquals(client, _pollInFlight)) return;
+        _pollInFlight = client;
+        TrafficTotals? totals;
+        try
+        {
+            totals = await client.ReadTotalsAsync().ConfigureAwait(true);
+        }
+        finally
+        {
+            if (ReferenceEquals(client, _pollInFlight)) _pollInFlight = null;
+        }
+        if (totals is null || !ReferenceEquals(client, _clash)) return;
 
-        var totals = await _clash.ReadTotalsAsync().ConfigureAwait(true);
-        if (totals is null) return;
-
-        var now = DateTimeOffset.Now;
+        var now = Stopwatch.GetTimestamp();
 
         if (_previousTotals is null)
         {
@@ -157,7 +175,7 @@ public sealed partial class MainViewModel
             return;
         }
 
-        var seconds = (now - _previousAt).TotalSeconds;
+        var seconds = Stopwatch.GetElapsedTime(_previousAt, now).TotalSeconds;
         if (seconds <= 0.01) return;
 
         // Движок перезапустился — суммы поехали вниз. Считать разницу от большего
@@ -168,6 +186,9 @@ public sealed partial class MainViewModel
             _sessionStartUp = totals.Up;
             _previousTotals = totals;
             _previousAt = now;
+            DownSpeed = UpSpeed = FormatSpeed(0);
+            SessionVolume = FormatSize(0);
+            FillFlat();
             return;
         }
 

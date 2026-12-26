@@ -170,12 +170,11 @@ public sealed class WfpKillSwitch : IDisposable
             (0xC0A80000, 0xFFFF0000),
         ];
 
+        var conditions = stackalloc FWPM_FILTER_CONDITION0[2];
         foreach (var (addr, mask) in ranges)
         {
             var network = new FWP_V4_ADDR_AND_MASK { addr = addr, mask = mask };
             var port = (ushort)53;
-
-            var conditions = stackalloc FWPM_FILTER_CONDITION0[2];
 
             conditions[0] = new FWPM_FILTER_CONDITION0
             {
