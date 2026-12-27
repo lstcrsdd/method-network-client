@@ -6,7 +6,10 @@
 // Foundation, either version 3 of the License, or (at your option) any later
 // version. See LICENSE for details.
 
+using System.Buffers.Binary;
 using System.Net;
+using System.Net.Sockets;
+using Method.Core.Tunnel;
 using System.Net.NetworkInformation;
 using System.Runtime.InteropServices;
 using System.Runtime.Versioning;
@@ -43,13 +46,11 @@ namespace Method.App.Services;
 public sealed class WfpKillSwitch : IDisposable
 {
     /// <summary>
-    /// Свои опознавательные знаки. Постоянные: по ним видно наши объекты в
-    /// системных средствах, и по ним же их можно убрать, если что-то осталось
-    /// от аварийной сборки.
+    /// При переподключении старый сеанс действует, пока не готов новый.
+    /// Их объекты должны принадлежать разным динамическим сеансам.
     /// </summary>
-    private static readonly Guid ProviderKey = new("6b8b4567-1f2e-4b3a-9c5d-methodvpn01".Replace("methodvpn", "8f1c2d3e"));
-
-    private static readonly Guid SubLayerKey = new("6b8b4567-1f2e-4b3a-9c5d-8f1c2d3e0002");
+    private readonly Guid _providerKey = Guid.NewGuid();
+    private readonly Guid _subLayerKey = Guid.NewGuid();
 
     /// <summary>
     /// Вес подслоя. Берём высокий, но не предельный: предельный отбирает
@@ -80,7 +81,8 @@ public sealed class WfpKillSwitch : IDisposable
     {
         public override bool IsInvalid => handle == IntPtr.Zero;
 
-        protected override bool ReleaseHandle() => PInvoke.FwpmEngineClose0(this) == 0;
+        // SafeHandle уже помечен закрытым, повторный DangerousAddRef невозможен.
+        protected override bool ReleaseHandle() => PInvoke.FwpmEngineClose0(new HANDLE(handle)) == 0;
     }
 
     private EngineHandle? _engine;
@@ -88,32 +90,43 @@ public sealed class WfpKillSwitch : IDisposable
 
     public string? LastError { get; private set; }
 
-    public bool Active => _engine is { IsInvalid: false };
+    public bool BlocksDirect { get; private set; }
 
     /// <summary>
     /// Включить блокировку. Возвращает <c>false</c> и заполняет
     /// <see cref="LastError"/>, если не вышло, — молчаливый отказ здесь означал
     /// бы «защита есть», когда её нет.
     /// </summary>
-    public unsafe bool Enable(string enginePath, string tunnelInterfaceName, bool allowLan)
+    public bool Enable(string enginePath, bool blockDirect, bool blockLanDns, bool requireTunnel = true)
     {
         Disable();
 
         try
         {
+            ulong luid = 0;
+            if (requireTunnel && !TryFindLuid(out luid))
+            {
+                LastError = "не найден однозначно определяемый активный адаптер Method";
+                return false;
+            }
             if (!Open("Method: блокировка утечки")) return false;
             if (!AddProvider()) return false;
             if (!AddSubLayer()) return false;
 
-            // Порядок здесь роли не играет: пока не добавлен запрет, ничего не
-            // блокируется, а фильтры внутри подслоя разбираются по весу, а не по
-            // очерёдности добавления.
-            if (!AllowEngine(enginePath)) return false;
-            if (!AllowInterface(tunnelInterfaceName)) return false;
-            if (!AllowLoopback()) return false;
-            if (allowLan && !AllowPrivateNetworks()) return false;
-            if (!AllowDhcp()) return false;
-            if (!BlockEverythingElse()) return false;
+            // Адрес IPv6 туннелю не назначается. Без запрета глобального
+            // IPv6 трафик ушёл бы на физический адаптер даже при работающем VPN.
+            if (!BlockAddress(IPAddress.Parse("2000::"), 3, dnsOnly: false)) return false;
+            if (blockLanDns && !BlockLanDns()) return false;
+            if (blockDirect)
+            {
+                if (!AllowEngine(enginePath)) return false;
+                if (requireTunnel && !AllowInterface(luid)) return false;
+                if (!AllowLoopback()) return false;
+                if (!AllowPrivateNetworks()) return false;
+                if (!AllowDhcp()) return false;
+                if (!BlockEverythingElse()) return false;
+                BlocksDirect = true;
+            }
 
             LastError = null;
             return true;
@@ -121,87 +134,92 @@ public sealed class WfpKillSwitch : IDisposable
         catch (Exception e)
         {
             Disable();
-            LastError = $"блокировка не поставлена: {e.Message}";
+            LastError = $"блокировка не поставлена (код 0x{e.HResult:X8})";
             return false;
         }
     }
 
-    /// <summary>
-    /// Закрыть шестую версию протокола целиком, кроме движка и петли.
-    ///
-    /// <para>Нужно даже без общей блокировки: адреса шестой версии туннелю мы
-    /// не выдаём, и система вольна пустить такой трафик мимо него. Снаружи это
-    /// выглядит идеально — «подключено», адрес сменился, — а часть соединений
-    /// всё это время идёт открытым путём.</para>
-    /// </summary>
-    public unsafe bool EnableIpv6Guard(string enginePath)
+    /// <summary>Сохраняем область прежних правил DNS: частные IPv4 и подключённые локальные подсети.</summary>
+    private bool BlockLanDns()
     {
-        Disable();
+        if (!BlockAddress(IPAddress.Parse("10.0.0.0"), 8, dnsOnly: true) ||
+            !BlockAddress(IPAddress.Parse("172.16.0.0"), 12, dnsOnly: true) ||
+            !BlockAddress(IPAddress.Parse("192.168.0.0"), 16, dnsOnly: true)) return false;
 
-        if (!Open("Method: шестая версия закрыта")) return false;
-        if (!AddProvider() || !AddSubLayer()) return false;
-
-        // Движку можно: сервер может быть доступен по шестой версии, и запрет
-        // без этого исключения закрыл бы сам туннель.
-        if (!AllowEngine(enginePath)) return false;
-        if (!AllowLoopback()) return false;
-
-        return AddFilter("Шестая версия закрыта", permit: false, BlockWeight, null, 0, ipv4: false);
-    }
-
-    /// <summary>
-    /// Закрыть обращения к именам в локальную сеть.
-    ///
-    /// <para>Домашний маршрутизатор — обычный резольвер, и система охотно
-    /// спрашивает его напрямую. Запрос уходит мимо туннеля, и провайдер видит,
-    /// какие имена спрашивают, даже когда сам трафик защищён.</para>
-    /// </summary>
-    public unsafe bool EnableLanDnsGuard()
-    {
-        Disable();
-
-        if (!Open("Method: имена мимо туннеля закрыты")) return false;
-        if (!AddProvider() || !AddSubLayer()) return false;
-
-        (uint Addr, uint Mask)[] ranges =
-        [
-            (0x0A000000, 0xFF000000),
-            (0xAC100000, 0xFFF00000),
-            (0xC0A80000, 0xFFFF0000),
-        ];
-
-        var conditions = stackalloc FWPM_FILTER_CONDITION0[2];
-        foreach (var (addr, mask) in ranges)
+        foreach (var adapter in NetworkInterface.GetAllNetworkInterfaces())
         {
-            var network = new FWP_V4_ADDR_AND_MASK { addr = addr, mask = mask };
-            var port = (ushort)53;
+            if (adapter.OperationalStatus != OperationalStatus.Up ||
+                adapter.NetworkInterfaceType == NetworkInterfaceType.Loopback) continue;
 
-            conditions[0] = new FWPM_FILTER_CONDITION0
+            foreach (var ip in adapter.GetIPProperties().UnicastAddresses)
             {
-                fieldKey = PInvoke.FWPM_CONDITION_IP_REMOTE_ADDRESS,
-                matchType = FWP_MATCH_TYPE.FWP_MATCH_EQUAL,
-                conditionValue = new FWP_CONDITION_VALUE0
-                {
-                    type = FWP_DATA_TYPE.FWP_V4_ADDR_MASK,
-                    Anonymous = { v4AddrMask = &network },
-                },
-            };
-
-            conditions[1] = new FWPM_FILTER_CONDITION0
-            {
-                fieldKey = PInvoke.FWPM_CONDITION_IP_REMOTE_PORT,
-                matchType = FWP_MATCH_TYPE.FWP_MATCH_EQUAL,
-                conditionValue = new FWP_CONDITION_VALUE0
-                {
-                    type = FWP_DATA_TYPE.FWP_UINT16,
-                    Anonymous = { uint16 = port },
-                },
-            };
-
-            if (!AddFilter("Имена в локальную сеть", permit: false, AllowWeight, conditions, 2, ipv6: false))
-                return false;
+                if (ip.PrefixLength == 0 || IPAddress.IsLoopback(ip.Address)) continue;
+                // Внутренний адрес DNS самого туннеля не относится к локальной сети.
+                if (TunLifecycle.IsTunnelAdapter(adapter.Name, adapter.Description, ip.Address, ip.PrefixLength)) continue;
+                if (!BlockAddress(ip.Address, ip.PrefixLength, dnsOnly: true)) return false;
+            }
         }
 
+        return true;
+    }
+
+    private unsafe bool BlockAddress(IPAddress address, int prefix, bool dnsOnly)
+    {
+        var conditions = stackalloc FWPM_FILTER_CONDITION0[3];
+        conditions[0] = new FWPM_FILTER_CONDITION0
+        {
+            fieldKey = PInvoke.FWPM_CONDITION_IP_REMOTE_ADDRESS,
+            matchType = FWP_MATCH_TYPE.FWP_MATCH_EQUAL,
+        };
+
+        // Обе структуры должны жить до последнего синхронного FwpmFilterAdd0.
+        var v4 = new FWP_V4_ADDR_AND_MASK();
+        var v6 = new FWP_V6_ADDR_AND_MASK();
+        var ipv4 = address.AddressFamily == AddressFamily.InterNetwork;
+        var bytes = address.GetAddressBytes();
+        if (ipv4)
+        {
+            v4.mask = uint.MaxValue << (32 - prefix);
+            v4.addr = BinaryPrimitives.ReadUInt32BigEndian(bytes) & v4.mask;
+            conditions[0].conditionValue.type = FWP_DATA_TYPE.FWP_V4_ADDR_MASK;
+            conditions[0].conditionValue.Anonymous.v4AddrMask = &v4;
+        }
+        else
+        {
+            v6.prefixLength = (byte)prefix;
+            for (var i = 0; i * 8 < prefix; i++)
+                v6.addr[i] = (byte)(bytes[i] & (0xFF << Math.Max(0, 8 * (i + 1) - prefix)));
+            conditions[0].conditionValue.type = FWP_DATA_TYPE.FWP_V6_ADDR_MASK;
+            conditions[0].conditionValue.Anonymous.v6AddrMask = &v6;
+        }
+
+        // Прямые запреты должны иметь приоритет даже перед разрешением локальной сети.
+        const ulong guardWeight = AllowWeight + 1;
+        if (!dnsOnly)
+            return AddFilter("Внешний IPv6", false, guardWeight, conditions, 1, ipv4, !ipv4);
+
+        conditions[1] = new FWPM_FILTER_CONDITION0
+        {
+            fieldKey = PInvoke.FWPM_CONDITION_IP_PROTOCOL,
+            matchType = FWP_MATCH_TYPE.FWP_MATCH_EQUAL,
+            conditionValue = new FWP_CONDITION_VALUE0 { type = FWP_DATA_TYPE.FWP_UINT8 },
+        };
+        conditions[2] = new FWPM_FILTER_CONDITION0
+        {
+            fieldKey = PInvoke.FWPM_CONDITION_IP_REMOTE_PORT,
+            matchType = FWP_MATCH_TYPE.FWP_MATCH_EQUAL,
+            conditionValue = new FWP_CONDITION_VALUE0
+            {
+                type = FWP_DATA_TYPE.FWP_UINT16,
+                Anonymous = { uint16 = 53 },
+            },
+        };
+
+        foreach (byte protocol in new byte[] { 6, 17 })
+        {
+            conditions[1].conditionValue.Anonymous.uint8 = protocol;
+            if (!AddFilter("DNS в локальную сеть", false, guardWeight, conditions, 3, ipv4, !ipv4)) return false;
+        }
         return true;
     }
 
@@ -215,6 +233,7 @@ public sealed class WfpKillSwitch : IDisposable
 
         // Закрытие идёт через защищённый дескриптор: он сам зовёт закрытие
         // подсистемы ровно один раз, сколько бы раз ни позвали нас.
+        BlocksDirect = false;
         _engine.Dispose();
         _engine = null;
     }
@@ -237,19 +256,19 @@ public sealed class WfpKillSwitch : IDisposable
     /// </summary>
     private unsafe bool Open(string title)
     {
-        var session = new FWPM_SESSION0
+        fixed (char* name = title)
         {
-            flags = PInvoke.FWPM_SESSION_FLAG_DYNAMIC,
-            displayData = Display(title, "Снимается вместе с процессом"),
-        };
-
-        HANDLE opened;
-        var code = PInvoke.FwpmEngineOpen0(null, 10 /* RPC_C_AUTHN_WINNT */, null, &session, &opened);
-
-        if (code != 0) return Fail("не удалось открыть подсистему фильтрации", code);
-
-        _engine = new EngineHandle(opened);
-        return true;
+            var session = new FWPM_SESSION0
+            {
+                flags = PInvoke.FWPM_SESSION_FLAG_DYNAMIC,
+                displayData = new FWPM_DISPLAY_DATA0 { name = name },
+            };
+            HANDLE opened;
+            var code = PInvoke.FwpmEngineOpen0(null, 10 /* RPC_C_AUTHN_WINNT */, null, &session, &opened);
+            if (code != 0) return Fail("не удалось открыть подсистему фильтрации", code);
+            _engine = new EngineHandle(opened);
+            return true;
+        }
     }
 
     private unsafe bool AddProvider()
@@ -259,16 +278,13 @@ public sealed class WfpKillSwitch : IDisposable
         {
             var provider = new FWPM_PROVIDER0
             {
-                providerKey = ProviderKey,
+                providerKey = _providerKey,
                 displayData = new FWPM_DISPLAY_DATA0 { name = name, description = note },
             };
 
             var code = PInvoke.FwpmProviderAdd0(_engine!, in provider, default);
 
-            // Провайдер уже есть — это не беда: он мог остаться от прошлого
-            // сеанса, потому что провайдер живёт дольше фильтров.
-            return code == 0 || code == 0x80320009 /* FWP_E_ALREADY_EXISTS */
-                || Fail("не удалось объявить провайдера", code);
+            return code == 0 || Fail("не удалось объявить провайдера", code);
         }
     }
 
@@ -278,14 +294,14 @@ public sealed class WfpKillSwitch : IDisposable
         {
             var layer = new FWPM_SUBLAYER0
             {
-                subLayerKey = SubLayerKey,
+                subLayerKey = _subLayerKey,
                 displayData = new FWPM_DISPLAY_DATA0 { name = name },
                 weight = SubLayerWeight,
             };
 
             var code = PInvoke.FwpmSubLayerAdd0(_engine!, in layer, default);
 
-            return code == 0 || code == 0x80320009 || Fail("не удалось объявить подслой", code);
+            return code == 0 || Fail("не удалось объявить подслой", code);
         }
     }
 
@@ -303,7 +319,7 @@ public sealed class WfpKillSwitch : IDisposable
         fixed (char* path = enginePath)
         {
             var code = PInvoke.FwpmGetAppIdFromFileName0(path, &appId);
-            if (code != 0) return Fail($"движок не опознан по пути «{enginePath}»", code);
+            if (code != 0) return Fail("движок не опознан", code);
         }
 
         try
@@ -332,17 +348,8 @@ public sealed class WfpKillSwitch : IDisposable
     /// идентификатору интерфейса, а не по имени: имя человек волен поменять, а
     /// фильтр обязан пережить переименование.
     /// </summary>
-    private unsafe bool AllowInterface(string interfaceName)
+    private unsafe bool AllowInterface(ulong value)
     {
-        if (!TryFindLuid(interfaceName, out var luid))
-        {
-            // Адаптера ещё нет — это не отказ: он появляется, когда движок
-            // поднимет туннель, а блокировка ставится раньше.
-            return true;
-        }
-
-        var value = luid;
-
         var condition = new FWPM_FILTER_CONDITION0
         {
             fieldKey = PInvoke.FWPM_CONDITION_IP_LOCAL_INTERFACE,
@@ -360,16 +367,14 @@ public sealed class WfpKillSwitch : IDisposable
     /// <summary>Петля: без неё встанет всё, что общается само с собой на машине.</summary>
     private unsafe bool AllowLoopback()
     {
-        var v4 = new FWP_V4_ADDR_AND_MASK { addr = 0x7F000000, mask = 0xFF000000 };
-
         var condition = new FWPM_FILTER_CONDITION0
         {
-            fieldKey = PInvoke.FWPM_CONDITION_IP_REMOTE_ADDRESS,
-            matchType = FWP_MATCH_TYPE.FWP_MATCH_EQUAL,
+            fieldKey = PInvoke.FWPM_CONDITION_FLAGS,
+            matchType = FWP_MATCH_TYPE.FWP_MATCH_FLAGS_ALL_SET,
             conditionValue = new FWP_CONDITION_VALUE0
             {
-                type = FWP_DATA_TYPE.FWP_V4_ADDR_MASK,
-                Anonymous = { v4AddrMask = &v4 },
+                type = FWP_DATA_TYPE.FWP_UINT32,
+                Anonymous = { uint32 = PInvoke.FWP_CONDITION_FLAG_IS_LOOPBACK },
             },
         };
 
@@ -377,8 +382,7 @@ public sealed class WfpKillSwitch : IDisposable
     }
 
     /// <summary>
-    /// Локальная сеть: принтеры, хранилища, шлюз. Отключаемо — кому нужна
-    /// герметичность, тот закрывает и это.
+    /// Локальная сеть: принтеры, хранилища, шлюз.
     /// </summary>
     private unsafe bool AllowPrivateNetworks()
     {
@@ -405,7 +409,7 @@ public sealed class WfpKillSwitch : IDisposable
                 },
             };
 
-            if (!AddFilter("Локальная сеть", permit: true, AllowWeight, &condition, 1)) return false;
+            if (!AddFilter("Локальная сеть", permit: true, AllowWeight, &condition, 1, ipv6: false)) return false;
         }
 
         return true;
@@ -444,7 +448,7 @@ public sealed class WfpKillSwitch : IDisposable
             },
         };
 
-        return AddFilter("Получение адреса", permit: true, AllowWeight, conditions, 2);
+        return AddFilter("Получение адреса", permit: true, AllowWeight, conditions, 2, ipv6: false);
     }
 
     /// <summary>Всё остальное — закрыто. Условий нет: фильтр ловит любое соединение.</summary>
@@ -466,15 +470,16 @@ public sealed class WfpKillSwitch : IDisposable
         foreach (var layer in layers)
         {
             var weightValue = weight;
+            var providerKey = _providerKey;
 
             fixed (char* title = $"Method: {name}")
             {
                 var filter = new FWPM_FILTER0
                 {
                     displayData = new FWPM_DISPLAY_DATA0 { name = title },
-                    providerKey = (Guid*)Unsafe(ProviderKey),
+                    providerKey = &providerKey,
                     layerKey = layer,
-                    subLayerKey = SubLayerKey,
+                    subLayerKey = _subLayerKey,
                     weight = new FWP_VALUE0
                     {
                         type = FWP_DATA_TYPE.FWP_UINT64,
@@ -494,58 +499,25 @@ public sealed class WfpKillSwitch : IDisposable
         return true;
     }
 
-    // ── Мелочи ──
-
-    /// <summary>
-    /// Идентификатор адаптера по имени. Перебираем список системы: имя,
-    /// показанное человеку, и системное имя интерфейса — разные строки, и
-    /// совпасть может любая из них.
-    /// </summary>
-    private static bool TryFindLuid(string name, out ulong luid)
+    /// <summary>Одного имени недостаточно. Допускаем только один активный Wintun с адресом Method.</summary>
+    private static unsafe bool TryFindLuid(out ulong luid)
     {
         luid = 0;
-
         foreach (var adapter in NetworkInterface.GetAllNetworkInterfaces())
         {
-            var matches =
-                string.Equals(adapter.Name, name, StringComparison.OrdinalIgnoreCase) ||
-                adapter.Description.Contains(name, StringComparison.OrdinalIgnoreCase);
+            if (adapter.OperationalStatus != OperationalStatus.Up ||
+                !adapter.Supports(NetworkInterfaceComponent.IPv4)) continue;
+            var properties = adapter.GetIPProperties();
+            if (!properties.UnicastAddresses.Any(ip => TunLifecycle.IsTunnelAdapter(
+                adapter.Name, adapter.Description, ip.Address, ip.PrefixLength))) continue;
 
-            if (!matches) continue;
-
-            var index = adapter.Supports(NetworkInterfaceComponent.IPv4)
-                ? adapter.GetIPProperties().GetIPv4Properties()?.Index
-                : null;
-
-            if (index is null) continue;
-
-            unsafe
-            {
-                NET_LUID_LH value;
-                if (PInvoke.ConvertInterfaceIndexToLuid((uint)index.Value, &value) != 0) continue;
-
-                luid = value.Value;
-                return true;
-            }
+            if (luid != 0 || properties.GetIPv4Properties()?.Index is not { } index) return false;
+            NET_LUID_LH value;
+            if (PInvoke.ConvertInterfaceIndexToLuid((uint)index, &value) != 0) return false;
+            luid = value.Value;
         }
 
-        return false;
-    }
-
-    private static unsafe FWPM_DISPLAY_DATA0 Display(string name, string description)
-    {
-        // Строки живут в закреплённой памяти до конца вызова, которому они
-        // отданы: подсистема копирует их себе, но делает это внутри вызова.
-        fixed (char* n = name)
-        fixed (char* d = description)
-        {
-            return new FWPM_DISPLAY_DATA0 { name = n, description = d };
-        }
-    }
-
-    private static unsafe void* Unsafe(in Guid value)
-    {
-        fixed (Guid* p = &value) return p;
+        return luid != 0;
     }
 
     private bool Fail(string what, uint code)

@@ -9,42 +9,19 @@
 namespace Method.Core.Tunnel;
 
 /// <summary>
-/// Отметка о том, что общую политику брандмауэра менял Method.
-/// Должна пережить падение службы, повторный запуск и неудачную попытку отката.
+/// Совместимость с версией 1.0.9. Старая отметка содержит дату, но не
+/// исходные настройки профилей. Штатный запуск не вправе их ослаблять.
+/// Динамические фильтры новых версий отметки не создают.
 /// </summary>
 public sealed class KillSwitchPolicy(string markerPath)
 {
-    public bool Enable(Func<bool> block)
-    {
-        var alreadyOwned = File.Exists(markerPath);
-        if (!alreadyOwned)
-        {
-            Directory.CreateDirectory(Path.GetDirectoryName(markerPath)!);
-            // Сбой записи не должен ни разрешить блокировку, ни оставить ложную
-            // отметку, по которой следующий запуск снимет чужую политику.
-            var temp = $"{markerPath}.{Guid.NewGuid():N}.tmp";
-            try
-            {
-                File.WriteAllText(temp, DateTimeOffset.UtcNow.ToString("O"));
-                File.Move(temp, markerPath);
-            }
-            finally
-            {
-                if (File.Exists(temp)) File.Delete(temp);
-            }
-        }
+    public bool RecoveryRequired => File.Exists(markerPath);
 
-        if (block()) return true;
-        if (!alreadyOwned) File.Delete(markerPath);
-        return false;
-    }
-
-    public bool Disable(bool force, Func<bool> restore)
+    public bool ClearLegacyMarker(bool confirmed)
     {
-        var owned = File.Exists(markerPath);
-        if (!force && !owned) return true;
-        if (!restore()) return false;
-        if (owned) File.Delete(markerPath);
+        if (!RecoveryRequired) return true;
+        if (!confirmed) return false;
+        File.Delete(markerPath);
         return true;
     }
 }

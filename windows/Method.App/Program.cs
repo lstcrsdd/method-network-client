@@ -118,10 +118,8 @@ internal static class Program
             .LogToTrace();
 
     /// <summary>
-    /// Аварийный выход: снять блокировку исходящего трафика, если она пережила
-    /// падение и машина осталась без сети. Именно этот режим называют сообщения об
-    /// ошибках, поэтому он обязан работать сам по себе — без интерфейса и без
-    /// привилегированной части.
+    /// Очистка правил старой установки по явной команде администратора.
+    /// Прежние версии не сохраняли политику профилей, поэтому её не меняем.
     /// </summary>
     private static int ResetFirewall()
     {
@@ -132,13 +130,24 @@ internal static class Program
             return 77;
         }
 
+        if (!KillSwitch.LegacyRecoveryRequired)
+        {
+            WriteLine("Method: отметки блокировки прежней версии нет, настройки не изменены.");
+            return 0;
+        }
+        if (ServiceControl.Query() is not (ServiceControl.State.Stopped or ServiceControl.State.Missing)
+            || TunnelClient.GetStatusAsync().GetAwaiter().GetResult() != TunnelClient.HostStatus.Unreachable)
+        {
+            WriteLine("Method: перед аварийным сбросом остановите службу MethodTunnel.");
+            return 1;
+        }
+
         var ok = KillSwitch.Disable(force: true);
-        KillSwitch.UnblockIpv6();
-        KillSwitch.UnblockLanDns();
 
         if (ok)
         {
-            WriteLine("Method: блокировка снята, исходящий трафик разрешён.");
+            WriteLine("Method: очистка правил прежней версии завершена. " +
+                      "Политика профилей не изменена, проверьте её с администратором.");
             return 0;
         }
 
@@ -193,7 +202,7 @@ internal static class Program
 
         using var guard = new WfpKillSwitch();
 
-        if (!guard.Enable(engine, Method.Core.Tunnel.TunLifecycle.InterfaceName, allowLan: true))
+        if (!guard.Enable(engine, blockDirect: true, blockLanDns: false, requireTunnel: false))
         {
             WriteLine($"Method: блокировка НЕ поставлена — {guard.LastError ?? "причина неизвестна"}");
             return 1;

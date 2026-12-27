@@ -62,6 +62,7 @@ public static unsafe class ServiceControl
     private const uint ScManagerConnect = 0x0001;
     private const uint ScManagerCreateService = 0x0002;
     private const uint ServiceChangeConfig = 0x0002;
+    private const uint ServiceStart = 0x0010; // требуется для SC_ACTION_RESTART
     private const uint ServiceQueryStatus = 0x0004;
     private const uint ServiceStop = 0x0020;
     private const uint Delete = 0x0001_0000;
@@ -125,7 +126,7 @@ public static unsafe class ServiceControl
             manager,
             ServiceName,
             DisplayName,
-            ServiceChangeConfig | ServiceQueryStatus | ServiceStop,
+            ServiceChangeConfig | ServiceQueryStatus | ServiceStart | ServiceStop,
             ENUM_SERVICE_TYPE.SERVICE_WIN32_OWN_PROCESS,
             SERVICE_START_TYPE.SERVICE_AUTO_START,
             SERVICE_ERROR.SERVICE_ERROR_NORMAL,
@@ -160,7 +161,7 @@ public static unsafe class ServiceControl
         // Служба уже есть — обновляем путь. Он мог измениться: например, сборка
         // переехала из отладочного каталога в Program Files.
         using var existing = PInvoke.OpenService(
-            manager, ServiceName, ServiceChangeConfig | ServiceQueryStatus | ServiceStop);
+            manager, ServiceName, ServiceChangeConfig | ServiceQueryStatus | ServiceStart | ServiceStop);
 
         if (existing is null || existing.IsInvalid)
             return $"служба есть, но открыть её не удалось: {LastError()}";

@@ -216,11 +216,8 @@ public static class Installer
             // Правила брандмауэра снимаются обязательно и до удаления файлов:
             // оставленная блокировка исходящего трафика переживёт удаление клиента,
             // и машина останется без сети, а чинить будет уже нечем.
-            if (!KillSwitch.Disable())
-                return Fail($"Не удалось снять блокировку трафика: {KillSwitch.LastError}. " +
-                            "Запустите Method.exe --firewall-reset от администратора и повторите удаление.");
-            KillSwitch.UnblockIpv6();
-            KillSwitch.UnblockLanDns();
+            if (!KillSwitch.Disable(migrate: true))
+                return Fail($"Удаление приостановлено. Проверьте брандмауэр. {KillSwitch.LastError}");
             RemoveFirewallRules();
 
             TryDelete(AppPaths.ProgramDataDir);

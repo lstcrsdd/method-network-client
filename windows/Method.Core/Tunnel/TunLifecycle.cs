@@ -7,6 +7,7 @@
 // version. See LICENSE for details.
 
 using System.Diagnostics;
+using System.Net.NetworkInformation;
 using System.Runtime.Versioning;
 
 namespace Method.Core.Tunnel;
@@ -27,11 +28,23 @@ namespace Method.Core.Tunnel;
 public static class TunLifecycle
 {
     /// <summary>
-    /// Имя сетевого адаптера. Wintun присваивает его уже после создания
-    /// устройства, поэтому оно же — единственная зацепка, чтобы потом убрать
-    /// за собой.
+    /// Базовое имя адаптера. Для идентификации сверяем ещё описание и адрес.
     /// </summary>
     public const string InterfaceName = AppPaths.ProductName;
+
+    /// <summary>Windows может добавить номер к имени и описанию повторно созданного адаптера.</summary>
+    public static bool IsTunnelAdapter(string name, string description, System.Net.IPAddress address, int prefix)
+    {
+        static bool Matches(string value, string expected, string separator) =>
+            value.Equals(expected, StringComparison.OrdinalIgnoreCase) ||
+            (value.StartsWith(expected + separator, StringComparison.OrdinalIgnoreCase) &&
+             value.Length > expected.Length + separator.Length &&
+             value[(expected.Length + separator.Length)..].All(char.IsAsciiDigit));
+
+        return Matches(name, InterfaceName, " ") &&
+               (Matches(description, "sing-tun Tunnel", " #") || Matches(description, "Wintun Userspace Tunnel", " #")) &&
+               prefix == 30 && address.ToString() == "198.18.2.1";
+    }
 
     /// <summary>Вызывать перед каждым запуском и переподключением.</summary>
     public static async Task PrepareForStartAsync(Action<string>? log = null, CancellationToken ct = default)
@@ -104,44 +117,32 @@ public static class TunLifecycle
     }
 
     /// <summary>
-    /// Убирает обломки прошлых запусков. Два разных случая и два разных лечения.
-    ///
-    /// <para><b>Наш адаптер остался включённым.</b> Отключаем по имени. Имя
-    /// сверяется точно, а не по маске: маска «Method*» задела бы адаптеры чужих
-    /// клиентов с похожим именем, а это ровно то, чего делать нельзя. Учтён и
-    /// случай, когда имя оказалось занято и драйвер добавил к нему номер.</para>
-    ///
-    /// <para><b>Устройство осталось сломанным.</b> Если запуск упал на полпути,
-    /// в системе остаётся устройство драйвера, которое нельзя ни поднять, ни
-    /// отключить: статус «Unknown» — запись есть, устройства нет; «Error» —
-    /// осталось после падения. Именно они и подвешивают следующий старт, и
-    /// убираются только удалением. Такое устройство не принадлежит уже никому,
-    /// поэтому убрать его — починка, а не вмешательство в чужой клиент.</para>
-    ///
-    /// <para>Заведомо работающие чужие адаптеры не трогаются вовсе. Раньше здесь
-    /// отключался любой неподнятый адаптер драйвера — это чинило наш запуск ценой
-    /// чужого выключённого туннеля, который потом не включался сам.</para>
+    /// После остановки нашего процесса остаться мог только его прежний адаптер.
+    /// Не удаляем чужие Wintun по общему описанию или статусу устройства.
+    /// В обычном случае запуск PowerShell не нужен.
     /// </summary>
     private static async Task CleanUpStaleAdaptersAsync(Action<string>? log, CancellationToken ct)
     {
-        var script = string.Join("; ",
-        [
-            // 1. Наши адаптеры: точное имя либо имя с номером, который добавил драйвер.
-            "$mine = Get-NetAdapter -IncludeHidden -ErrorAction SilentlyContinue | Where-Object { " +
-                $"$_.Name -eq '{InterfaceName}' -or $_.Name -match '^{InterfaceName} \\d+$' }}",
-            "foreach ($a in $mine) { try { Disable-NetAdapter -Name $a.Name -Confirm:$false -ErrorAction SilentlyContinue } catch {} }",
+        try
+        {
+            var stale = NetworkInterface.GetAllNetworkInterfaces().Where(adapter =>
+                adapter.OperationalStatus == OperationalStatus.Up &&
+                adapter.GetIPProperties().UnicastAddresses.Any(ip =>
+                    IsTunnelAdapter(adapter.Name, adapter.Description, ip.Address, ip.PrefixLength))).ToArray();
+            if (stale.Length != 1 || !Guid.TryParse(stale[0].Id, out var guid)) return;
 
-            // 2. Сломанные устройства драйвера — только удалением.
-            "$broken = Get-PnpDevice -Class Net -ErrorAction SilentlyContinue | Where-Object { " +
-                "$_.FriendlyName -like '*Wintun*' -and $_.Status -in @('Unknown','Error') }",
-            "foreach ($d in $broken) { try { & pnputil /remove-device $d.InstanceId } catch {} }",
-        ]);
-
-        await RunHiddenAsync(
-            "powershell.exe",
-            $"-NoProfile -NonInteractive -ExecutionPolicy Bypass -Command \"{script}\"",
-            log,
-            ct).ConfigureAwait(false);
+            // Если между проверкой и запуском команда встретит уже другой
+            // интерфейс с прежним именем, GUID не совпадёт.
+            var script = "Get-NetAdapter -IncludeHidden -ErrorAction SilentlyContinue | " +
+                         $"Where-Object {{ $_.InterfaceGuid -eq [guid]'{guid:D}' }} | " +
+                         "Disable-NetAdapter -Confirm:$false -ErrorAction Stop";
+            await RunHiddenAsync("powershell.exe", $"-NoProfile -NonInteractive -Command \"{script}\"", log, ct)
+                .ConfigureAwait(false);
+        }
+        catch (NetworkInformationException e)
+        {
+            log?.Invoke($"Уборка: адаптер не удалось проверить (код {e.ErrorCode})");
+        }
     }
 
     private static async Task RunHiddenAsync(string file, string arguments, Action<string>? log, CancellationToken ct)

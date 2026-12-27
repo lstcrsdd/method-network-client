@@ -18,53 +18,24 @@ public sealed class KillSwitchPolicyTests : IDisposable
 
     public void Dispose() => Directory.Delete(_dir, recursive: true);
 
-    [Fact]
-    public void Без_записи_отметки_блокировка_не_начинается()
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void Без_старой_отметки_профили_не_меняются_даже_при_сбросе(bool force)
     {
-        var blocked = false;
-        // Каталог вместо файла воспроизводит отказ даже при запуске от администратора.
-        Directory.CreateDirectory(Marker);
         var policy = new KillSwitchPolicy(Marker);
-        var error = Record.Exception(() => policy.Enable(() => blocked = true));
-        Assert.True(error is IOException or UnauthorizedAccessException);
-        Assert.False(blocked);
-        Assert.Empty(Directory.GetFiles(_dir));
+        Assert.True(policy.ClearLegacyMarker(force));
+        Assert.False(policy.RecoveryRequired);
     }
 
     [Fact]
-    public void Повторная_остановка_после_сбоя_снимает_нашу_блокировку()
+    public void Аварийная_отметка_не_ослабляет_профили_при_перезапуске()
     {
+        File.WriteAllText(Marker, DateTimeOffset.UtcNow.ToString("O"));
         var policy = new KillSwitchPolicy(Marker);
-        Assert.True(policy.Enable(() => File.Exists(Marker)));
-        Assert.False(policy.Disable(false, () => false));
-        Assert.True(File.Exists(Marker));
-
-        var restarted = new KillSwitchPolicy(Marker);
-        var restored = false;
-        Assert.True(restarted.Disable(false, () => restored = true));
-        Assert.True(restored);
-        Assert.False(File.Exists(Marker));
-    }
-
-    [Fact]
-    public void Отказ_повторного_включения_не_стирает_прежнюю_отметку()
-    {
-        var policy = new KillSwitchPolicy(Marker);
-        Assert.False(policy.Enable(() => false));
-        Assert.False(File.Exists(Marker));
-        Assert.True(policy.Enable(() => true));
-        Assert.False(policy.Enable(() => false));
-        Assert.True(File.Exists(Marker));
-    }
-
-    [Fact]
-    public void Без_отметки_только_явный_аварийный_сброс_меняет_политику()
-    {
-        var policy = new KillSwitchPolicy(Marker);
-        var restored = false;
-        Assert.True(policy.Disable(false, () => restored = true));
-        Assert.False(restored);
-        Assert.True(policy.Disable(true, () => restored = true));
-        Assert.True(restored);
+        Assert.False(policy.ClearLegacyMarker(false));
+        Assert.True(policy.RecoveryRequired);
+        Assert.True(policy.ClearLegacyMarker(true));
+        Assert.False(policy.RecoveryRequired);
     }
 }
