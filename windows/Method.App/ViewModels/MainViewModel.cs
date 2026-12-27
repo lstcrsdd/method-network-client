@@ -50,7 +50,7 @@ public sealed partial class MainViewModel : ObservableObject
 
     public MainViewModel() : this(
         ProfileStore.Default(new DpapiSecretBox()),
-        new SubscriptionService(new HttpClient(DirectHttp.Handler()), new WindowsDeviceIdentity()))
+        new SubscriptionService(DirectHttp.Handler(), new WindowsDeviceIdentity()))
     {
     }
 

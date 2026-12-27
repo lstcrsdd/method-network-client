@@ -32,6 +32,7 @@ enum SubscriptionService {
     }
 
     enum FetchError: Error, LocalizedError {
+        case invalidAddress
         case tooLarge
         case network(String)
         case empty
@@ -43,6 +44,7 @@ enum SubscriptionService {
 
         var errorDescription: String? {
             switch self {
+            case .invalidAddress:           return "Недопустимый адрес или перенаправление подписки. Для HWID нужен HTTPS."
             case .tooLarge:                 return "Размер подписки превышает 8 МБ"
             case .network(let m):           return "Не удалось загрузить подписку: \(m)"
             case .empty:                    return "Подписка пуста или ссылки не распознаны"
@@ -71,6 +73,7 @@ enum SubscriptionService {
             } catch let error as FetchError {
                 lastError = error
                 // Сообщение провайдера не зависит от UA — пробовать другой смысла нет.
+                if case .invalidAddress = error { throw error }
                 if case .tooLarge = error { throw error }
                 if case .providerMessage = error { throw error }
             } catch {
@@ -80,40 +83,130 @@ enum SubscriptionService {
         throw lastError
     }
 
-    private static func fetchOnce(_ url: URL, userAgent: String) async throws -> FetchResult {
-        var request = URLRequest(url: resolvedURL(url), timeoutInterval: 10)
-        request.setValue(userAgent, forHTTPHeaderField: "User-Agent")
-        request.setValue(DeviceIdentity.hwid, forHTTPHeaderField: "X-HWID")
-        request.setValue(DeviceIdentity.hwid, forHTTPHeaderField: "HWID")
-        request.setValue(DeviceIdentity.hwid, forHTTPHeaderField: "Hwid")
-        request.setValue(DeviceIdentity.hwid, forHTTPHeaderField: "X-Method-HWID")
-        request.setValue(DeviceIdentity.hwid, forHTTPHeaderField: "X-Device-HWID")
-        request.setValue(DeviceIdentity.hwid, forHTTPHeaderField: "X-Client-HWID")
-        request.setValue(DeviceIdentity.shortHWID, forHTTPHeaderField: "X-Device-ID")
-        request.setValue(DeviceIdentity.deviceName, forHTTPHeaderField: "X-Device-Name")
-        request.setValue("macOS", forHTTPHeaderField: "X-Device-Platform")
-        request.setValue(DeviceIdentity.hashedHWID, forHTTPHeaderField: "X-Method-HWID-Hash")
+    /// Не позволяем URLSession пересылать заголовки панели автоматически.
+    private final class Transport: NSObject, URLSessionTaskDelegate {
+        static let session: URLSession = {
+            let config = URLSessionConfiguration.ephemeral
+            config.urlCache = nil
+            config.httpCookieStorage = nil
+            config.urlCredentialStorage = nil
+            config.requestCachePolicy = .reloadIgnoringLocalCacheData
+            return URLSession(configuration: config, delegate: Transport(), delegateQueue: nil)
+        }()
 
+        func urlSession(_ session: URLSession, task: URLSessionTask,
+                        willPerformHTTPRedirection response: HTTPURLResponse,
+                        newRequest request: URLRequest,
+                        completionHandler: @escaping (URLRequest?) -> Void) {
+            completionHandler(nil)
+        }
+    }
+
+    struct Download {
+        private(set) var url: URL
+        private var allowDevice: Bool
+        private let deviceInURL: Bool
+        private var redirects = 0
+
+        private static func valid(_ url: URL) -> Bool {
+            ["https", "http"].contains(url.scheme?.lowercased() ?? "")
+                && url.host?.isEmpty == false && url.user == nil && url.password == nil
+        }
+
+        private static func sameOrigin(_ a: URL, _ b: URL) -> Bool {
+            func port(_ url: URL) -> Int { url.port ?? (url.scheme?.lowercased() == "https" ? 443 : 80) }
+            return a.scheme?.lowercased() == b.scheme?.lowercased()
+                && a.host?.lowercased() == b.host?.lowercased() && port(a) == port(b)
+        }
+
+        init(_ url: URL, hwid: @autoclosure () -> String) throws {
+            guard Self.valid(url) else { throw FetchError.invalidAddress }
+            allowDevice = url.scheme?.lowercased() == "https"
+            var raw = url.absoluteString
+            let placeholders = ["hwid", "device_id", "deviceId"].flatMap { ["{\($0)}", "%7B\($0)%7D"] }
+            deviceInURL = placeholders.contains { raw.range(of: $0, options: .caseInsensitive) != nil }
+            if deviceInURL {
+                guard allowDevice else { throw FetchError.invalidAddress }
+                let id = hwid()
+                for key in placeholders {
+                    raw = raw.replacingOccurrences(of: key, with: id, options: .caseInsensitive)
+                }
+            }
+            guard let resolved = URL(string: raw), Self.valid(resolved), Self.sameOrigin(url, resolved)
+            else { throw FetchError.invalidAddress }
+            self.url = resolved
+        }
+
+        mutating func follow(_ location: String?) throws {
+            guard redirects < 5, let location, !location.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                  let next = URL(string: location, relativeTo: url)?.absoluteURL, Self.valid(next),
+                  url.scheme?.lowercased() != "https" || next.scheme?.lowercased() == "https"
+            else { throw FetchError.invalidAddress }
+            if !Self.sameOrigin(url, next) {
+                guard !deviceInURL else { throw FetchError.invalidAddress }
+                // Запрет сохраняется и при возвращении на исходный сервер.
+                allowDevice = false
+            }
+            redirects += 1
+            url = next
+        }
+
+        func request(userAgent: String, deviceHeaders: () -> [String: String]) -> URLRequest {
+            var request = URLRequest(url: url, timeoutInterval: 10)
+            request.setValue(userAgent, forHTTPHeaderField: "User-Agent")
+            if allowDevice {
+                for (key, value) in deviceHeaders() {
+                    request.setValue(value, forHTTPHeaderField: key)
+                }
+            }
+            return request
+        }
+    }
+
+    private static func deviceHeaders() -> [String: String] {
+        let id = DeviceIdentity.hwid
+        return ["X-HWID": id, "HWID": id, "X-Method-HWID": id, "X-Device-HWID": id,
+                "X-Client-HWID": id, "X-Device-ID": DeviceIdentity.shortHWID,
+                "X-Device-Name": DeviceIdentity.deviceName, "X-Device-Platform": "macOS",
+                "X-Method-HWID-Hash": DeviceIdentity.hashedHWID]
+    }
+
+    private static func download(_ url: URL, userAgent: String) async throws -> (Data, HTTPURLResponse) {
+        var source = try Download(url, hwid: DeviceIdentity.hwid)
+        let limit = 8 * 1024 * 1024
+        while true {
+            try Task.checkCancellation()
+            let request = source.request(userAgent: userAgent, deviceHeaders: deviceHeaders)
+            let (bytes, response) = try await Transport.session.bytes(for: request)
+            defer { bytes.task.cancel() }
+            guard let http = response as? HTTPURLResponse else { throw FetchError.network("нет ответа") }
+            if [300, 301, 302, 303, 307, 308].contains(http.statusCode) {
+                try source.follow(http.value(forHTTPHeaderField: "Location"))
+                continue
+            }
+            guard response.expectedContentLength <= limit else { throw FetchError.tooLarge }
+            var data = Data()
+            for try await byte in bytes {
+                guard data.count < limit else { throw FetchError.tooLarge }
+                data.append(byte)
+            }
+            return (data, http)
+        }
+    }
+
+    private static func fetchOnce(_ url: URL, userAgent: String) async throws -> FetchResult {
         let data: Data
         let http: HTTPURLResponse
         do {
-            let limit = 8 * 1024 * 1024
-            request.cachePolicy = .reloadIgnoringLocalCacheData
-            let (bytes, response) = try await URLSession.shared.bytes(for: request)
-            defer { bytes.task.cancel() }
-            guard response.expectedContentLength <= limit else { throw FetchError.tooLarge }
-            var d = Data()
-            for try await byte in bytes {
-                guard d.count < limit else { throw FetchError.tooLarge }
-                d.append(byte)
-            }
-            guard let h = response as? HTTPURLResponse else { throw FetchError.network("нет ответа") }
-            data = d; http = h
+            (data, http) = try await download(url, userAgent: userAgent)
         } catch let error as FetchError {
             throw error
         } catch {
-            throw FetchError.network(error.localizedDescription)
+            try Task.checkCancellation()
+            // Описание системной ошибки может содержать URL с токеном.
+            throw FetchError.network("код \((error as NSError).code)")
         }
+
         if let htmlError = htmlErrorMessage(data), http.statusCode >= 500 {
             throw FetchError.network("HTTP \(http.statusCode): \(htmlError)")
         }
@@ -211,20 +304,6 @@ enum SubscriptionService {
               let text = String(data: data, encoding: .utf8),
               !text.isEmpty else { return nil }
         return text
-    }
-
-    /// Некоторые панели выдают подписку по ссылке с плейсхолдером устройства,
-    /// например `/sub/{hwid}` или `?device_id={device_id}`.
-    private static func resolvedURL(_ url: URL) -> URL {
-        let raw = url.absoluteString
-        let replaced = raw
-            .replacingOccurrences(of: "{hwid}", with: DeviceIdentity.hwid)
-            .replacingOccurrences(of: "{HWID}", with: DeviceIdentity.hwid)
-            .replacingOccurrences(of: "{device_id}", with: DeviceIdentity.hwid)
-            .replacingOccurrences(of: "{DEVICE_ID}", with: DeviceIdentity.hwid)
-            .replacingOccurrences(of: "{deviceId}", with: DeviceIdentity.hwid)
-            .replacingOccurrences(of: "{DEVICEID}", with: DeviceIdentity.hwid)
-        return URL(string: replaced) ?? url
     }
 
     // MARK: - Нативный sing-box JSON (формат нашего движка — самый надёжный путь)

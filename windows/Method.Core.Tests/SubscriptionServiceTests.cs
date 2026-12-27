@@ -195,16 +195,115 @@ public class SubscriptionServiceTests
 
         var request = Assert.Single(handler.Requests);
         Assert.Equal("TEST-HWID", request.Headers.GetValues("X-HWID").Single());
+        Assert.Equal("TEST-HWID", request.Headers.GetValues("HWID").Single());
         Assert.Equal("Windows", request.Headers.GetValues("X-Device-Platform").Single());
+        Assert.False(request.Headers.Contains("X-Device-Name")); // Имя FakeDevice не в ASCII.
     }
 
     [Fact]
-    public async Task Подстановка_устройства_в_адресе_раскрывается()
+    public void Обработчик_подписки_не_пересылает_заголовки_сам()
+    {
+        using var sockets = new SocketsHttpHandler();
+        _ = new SubscriptionService(sockets, new FakeDevice());
+        Assert.False(sockets.AllowAutoRedirect);
+        Assert.False(sockets.UseCookies);
+    }
+
+    [Theory]
+    [InlineData("{hwid}")]
+    [InlineData("%7BHWID%7d")]
+    [InlineData("%7bdevice_ID%7D")]
+    public async Task Подстановка_устройства_в_адресе_раскрывается(string placeholder)
     {
         var handler = new StubHandler(_ => Ok(Hysteria2Link)());
-        await Service(handler).FetchAsync("https://sub.example.com/sub/{hwid}");
+        await Service(handler).FetchAsync($"https://sub.example.com/sub/{placeholder}?id=a%2Fb");
 
-        Assert.Equal("https://sub.example.com/sub/TEST-HWID", handler.Requests[0].RequestUri!.ToString());
+        Assert.Equal("https://sub.example.com/sub/TEST-HWID?id=a%2Fb", handler.Requests[0].RequestUri!.AbsoluteUri);
+    }
+
+    [Theory]
+    [InlineData("/list/v2", true)]
+    [InlineData("https://SUB.example.com:443/list/v2", true)]
+    [InlineData("https://sub.example.com:8443/list/v2", false)]
+    [InlineData("//cdn.example.com/list/v2", false)]
+    [InlineData("https://sub.example.com.other.test/list/v2", false)]
+    public async Task Перенаправление_ограничивает_заголовки_источником_подписки(string location, bool same)
+    {
+        var handler = new StubHandler(r => r.RequestUri!.AbsolutePath == "/list"
+            ? Redirect(location) : Ok(Hysteria2Link)());
+        var result = await Service(handler).FetchAsync("https://sub.example.com/list");
+
+        Assert.Single(result.Profiles);
+        Assert.Equal(2, handler.Requests.Count);
+        var first = handler.Requests[0];
+        var next = handler.Requests[1];
+        Assert.True(first.Headers.Contains("X-HWID"));
+        Assert.Equal(first.Headers.UserAgent.ToString(), next.Headers.UserAgent.ToString());
+        if (same) Assert.True(next.Headers.Contains("X-HWID"));
+        else AssertNoDevice(next);
+    }
+
+    [Theory]
+    [InlineData("//cdn.example.com/test")]
+    [InlineData("https://cdn.example.com/TEST-HWID/list")]
+    public async Task Адрес_с_подстановкой_устройства_не_передаётся_другому_сайту(string location)
+    {
+        var handler = new StubHandler(r => r.RequestUri!.AbsolutePath.EndsWith("/list", StringComparison.Ordinal)
+            ? Redirect("next") : Redirect(location));
+        var error = await Assert.ThrowsAsync<SubscriptionException>(
+            () => Service(handler).FetchAsync("https://sub.example.com/{hwid}/list"));
+        Assert.Equal(SubscriptionFailure.InvalidAddress, error.Failure);
+        Assert.Equal(2, handler.Requests.Count);
+        Assert.Equal("https://sub.example.com/TEST-HWID/next", handler.Requests[1].RequestUri!.AbsoluteUri);
+        Assert.DoesNotContain("TEST-HWID", error.Message, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task Возврат_с_чужого_сервера_не_восстанавливает_идентификатор()
+    {
+        var handler = new StubHandler(r => r.RequestUri!.AbsolutePath switch
+        {
+            "/list" => Redirect("https://cdn.example.com/next"),
+            "/next" => Redirect("https://sub.example.com/back"),
+            _ => Ok(Hysteria2Link)(),
+        });
+        await Service(handler).FetchAsync("https://sub.example.com/list");
+        Assert.Equal(3, handler.Requests.Count);
+        Assert.All(handler.Requests.Skip(1), AssertNoDevice);
+    }
+
+    [Theory]
+    [InlineData("http://sub.example.com/insecure")]
+    [InlineData("file:///C:/test")]
+    [InlineData("https://user:token@cdn.example.com/list")]
+    public async Task Запрещённое_перенаправление_не_повторяет_запрос(string location)
+    {
+        var handler = new StubHandler(_ => Redirect(location));
+        var error = await Assert.ThrowsAsync<SubscriptionException>(
+            () => Service(handler).FetchAsync("https://sub.example.com/list"));
+        Assert.Single(handler.Requests);
+        Assert.DoesNotContain(location, error.Message, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task Цикл_перенаправлений_не_повторяется_для_каждого_клиента()
+    {
+        var handler = new StubHandler(_ => Redirect("/list"));
+        await Assert.ThrowsAsync<SubscriptionException>(
+            () => Service(handler).FetchAsync("https://sub.example.com/list"));
+        Assert.InRange(handler.Requests.Count, 1, 6);
+    }
+
+    [Fact]
+    public async Task По_http_не_передаются_сведения_об_устройстве()
+    {
+        var handler = new StubHandler(_ => Ok(Hysteria2Link)());
+        var service = Service(handler);
+        await service.FetchAsync("http://sub.example.com/list");
+        await Assert.ThrowsAsync<SubscriptionException>(() => service.FetchAsync("http://sub.example.com/{hwid}"));
+        await Assert.ThrowsAsync<SubscriptionException>(() => service.FetchAsync("http://sub.example.com/%7Bhwid%7D"));
+        await Assert.ThrowsAsync<SubscriptionException>(() => service.FetchAsync("https:///list"));
+        AssertNoDevice(Assert.Single(handler.Requests));
     }
 
     // MARK: Отказы
@@ -289,6 +388,16 @@ public class SubscriptionServiceTests
     }
 
     // MARK: Подставные части
+
+    private static HttpResponseMessage Redirect(string location) =>
+        new(HttpStatusCode.Found) { Headers = { Location = new Uri(location, UriKind.RelativeOrAbsolute) } };
+
+    private static void AssertNoDevice(HttpRequestMessage request)
+    {
+        Assert.DoesNotContain(request.Headers, h => h.Key.Contains("hwid", StringComparison.OrdinalIgnoreCase)
+            || h.Key.StartsWith("X-Device-", StringComparison.OrdinalIgnoreCase));
+        Assert.DoesNotContain("TEST-HWID", request.RequestUri!.AbsoluteUri, StringComparison.Ordinal);
+    }
 
     private static Func<HttpResponseMessage> Ok(string body, Action<HttpResponseMessage>? headers = null) => () =>
     {
