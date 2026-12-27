@@ -108,18 +108,7 @@ public static class NodeProbe
                 AllowAutoRedirect = false,
             });
             var api = new ClashApiClient(http, $"127.0.0.1:{port}", secret);
-            int? best = null;
-            for (var i = 0; i < Attempts; i++)
-            {
-                var delay = await api.DelayAsync(SingBoxConfigBuilder.ProxyTag, CheckUrl,
-                    (int)RequestTimeout.TotalMilliseconds, ct).ConfigureAwait(false);
-                if (delay is { } ms) best = best is { } prev ? Math.Min(prev, ms) : ms;
-                // Один тайм-аут контрольного сайта ещё не означает, что узел
-                // недоступен. После двух неудач подряд без ответа останавливаемся.
-                else if (i > 0 && best is null) break;
-            }
-
-            return best is { } found ? NodeProbeResult.Ok(found) : NodeProbeResult.Fail("нет ответа");
+            return await MeasureAsync(api, ct).ConfigureAwait(false);
         }
         catch (IOException) when (!ct.IsCancellationRequested)
         {
@@ -133,6 +122,23 @@ public static class NodeProbe
                 engine.Dispose();
             }
         }
+    }
+
+    internal static async Task<NodeProbeResult> MeasureAsync(ClashApiClient api, CancellationToken ct)
+    {
+        int? best = null;
+        for (var i = 0; i < Attempts; i++)
+        {
+            ct.ThrowIfCancellationRequested();
+            var delay = await api.DelayAsync(SingBoxConfigBuilder.ProxyTag, CheckUrl,
+                (int)RequestTimeout.TotalMilliseconds, ct).ConfigureAwait(false);
+            if (delay is { } ms) best = best is { } prev ? Math.Min(prev, ms) : ms;
+            // Один тайм-аут контрольного сайта ещё не означает, что узел
+            // недоступен. После двух неудач подряд без ответа останавливаемся.
+            else if (i > 0 && best is null) break;
+        }
+
+        return best is { } found ? NodeProbeResult.Ok(found) : NodeProbeResult.Fail("нет ответа");
     }
 
     private static async Task<bool> WaitListening(int port, Process engine, CancellationToken ct)
