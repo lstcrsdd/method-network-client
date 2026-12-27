@@ -9,6 +9,8 @@
 using System.Diagnostics;
 using System.Net;
 using System.Net.Sockets;
+using System.Security.Cryptography;
+using System.Text;
 using Method.Core.Core;
 using Method.Core.Models;
 
@@ -37,8 +39,8 @@ public sealed record NodeProbeResult(bool Reachable, int? Milliseconds, string? 
 /// интерфейсу. Иначе его путь к узлу завернул бы в себя поднятый туннель, и замер
 /// показывал бы проходимость «VPN внутри VPN», а не то, что видит провайдер.</para>
 ///
-/// <para>Конфигурация несёт пароль узла, поэтому лежит на диске ровно столько,
-/// сколько движку нужно, чтобы её прочитать, и в каталоге пользователя.</para>
+/// <para>Каждый замер получает отдельный ключ управления. Клиент передаёт
+/// конфигурацию через stdin и не открывает локальный прокси.</para>
 /// </summary>
 public static class NodeProbe
 {
@@ -69,20 +71,18 @@ public static class NodeProbe
         if (!File.Exists(enginePath)) return NodeProbeResult.Fail("движок не найден");
 
         var port = FreePort();
-        var dir = Path.Combine(AppPaths.UserDataDir, "probe");
-        Directory.CreateDirectory(dir);
-        var config = Path.Combine(dir, $"{Guid.NewGuid():N}.json");
+        var secret = Convert.ToHexString(RandomNumberGenerator.GetBytes(32));
+        var config = SingBoxConfigBuilder.BuildProbeJson(profile, port, secret, bindInterface);
 
         Process? engine = null;
         try
         {
-            await File.WriteAllTextAsync(config, SingBoxConfigBuilder.BuildProbeJson(profile, port, bindInterface), ct)
-                .ConfigureAwait(false);
-
-            engine = Process.Start(new ProcessStartInfo(enginePath, $"run -c \"{config}\"")
+            engine = Process.Start(new ProcessStartInfo(enginePath, "run -c stdin")
             {
                 UseShellExecute = false,
                 CreateNoWindow = true,
+                RedirectStandardInput = true,
+                StandardInputEncoding = new UTF8Encoding(false),
                 RedirectStandardOutput = true,
                 RedirectStandardError = true,
             });
@@ -96,66 +96,40 @@ public static class NodeProbe
             engine.BeginOutputReadLine();
             engine.BeginErrorReadLine();
 
-            var listening = await WaitListening(port, engine, ct).ConfigureAwait(false);
-            TryDelete(config);
+            await using (var input = engine.StandardInput)
+                await input.WriteAsync(config.AsMemory(), ct).ConfigureAwait(false);
 
-            if (!listening) return NodeProbeResult.Fail("движок не поднялся на узле");
+            if (!await WaitListening(port, engine, ct).ConfigureAwait(false))
+                return NodeProbeResult.Fail("движок не поднялся на узле");
 
+            using var http = new HttpClient(new SocketsHttpHandler
+            {
+                UseProxy = false,
+                AllowAutoRedirect = false,
+            });
+            var api = new ClashApiClient(http, $"127.0.0.1:{port}", secret);
             int? best = null;
-            string? lastFailure = null;
-
             for (var i = 0; i < Attempts; i++)
             {
-                var (ms, failure) = await Request(port, ct).ConfigureAwait(false);
-                if (ms is { } got) best = best is { } prev ? Math.Min(prev, got) : got;
-                else lastFailure = failure;
-
-                // Первый отказ без единого успеха — узел скорее всего молчит; ждать
-                // ещё два таймаута по восемь секунд незачем.
-                if (best is null && i == 0 && failure == "нет ответа") break;
+                var delay = await api.DelayAsync(SingBoxConfigBuilder.ProxyTag, CheckUrl,
+                    (int)RequestTimeout.TotalMilliseconds, ct).ConfigureAwait(false);
+                if (delay is { } ms) best = best is { } prev ? Math.Min(prev, ms) : ms;
+                else if (best is null) break;
             }
 
-            return best is { } found ? NodeProbeResult.Ok(found) : NodeProbeResult.Fail(lastFailure ?? "нет ответа");
+            return best is { } found ? NodeProbeResult.Ok(found) : NodeProbeResult.Fail("нет ответа");
+        }
+        catch (IOException) when (!ct.IsCancellationRequested)
+        {
+            return NodeProbeResult.Fail("движок не принял конфигурацию");
         }
         finally
         {
-            TryDelete(config);
             if (engine is not null)
             {
                 try { engine.Kill(entireProcessTree: true); } catch (InvalidOperationException) { }
                 engine.Dispose();
             }
-        }
-    }
-
-    private static async Task<(int? Ms, string? Failure)> Request(int port, CancellationToken ct)
-    {
-        // Каждый запрос — новое соединение: проба по соединению, открытому до того,
-        // как узел замолчал, сказала бы «проходит» там, где уже не проходит.
-        using var http = new HttpClient(new SocketsHttpHandler
-        {
-            Proxy = new WebProxy($"http://127.0.0.1:{port}"),
-            UseProxy = true,
-            PooledConnectionLifetime = TimeSpan.Zero,
-        })
-        {
-            Timeout = RequestTimeout,
-        };
-
-        var watch = Stopwatch.StartNew();
-        try
-        {
-            using var response = await http.GetAsync(CheckUrl, HttpCompletionOption.ResponseHeadersRead, ct)
-                .ConfigureAwait(false);
-            return ((int)watch.ElapsedMilliseconds, null);
-        }
-        catch (TaskCanceledException) when (!ct.IsCancellationRequested)
-        {
-            return (null, "нет ответа");
-        }
-        catch (HttpRequestException)
-        {
-            return (null, "соединение оборвано");
         }
     }
 
@@ -190,11 +164,6 @@ public static class NodeProbe
         using var listener = new TcpListener(IPAddress.Loopback, 0);
         listener.Start();
         return ((IPEndPoint)listener.LocalEndpoint).Port;
-    }
-
-    private static void TryDelete(string path)
-    {
-        try { File.Delete(path); } catch (IOException) { } catch (UnauthorizedAccessException) { }
     }
 }
 

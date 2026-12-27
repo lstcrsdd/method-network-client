@@ -142,6 +142,26 @@ public enum LaneConfigBuilder {
         assemble(profiles: profiles, policy: nil, options: options)
     }
 
+    /// В режиме одного сервера сохраняем исключения и приоритет правил.
+    static func singleServerJSON(profile: ServerProfile, policy: LanePolicy,
+                                 options: SingBoxConfigBuilder.Options) throws -> String {
+        try policy.validateRouting()
+        let direct = Set(policy.lanes.filter { $0.allowsDirect }.map { $0.id })
+        let rules = policyRules(policy) { lane in
+            direct.contains(lane) ? SingBoxConfigBuilder.Tag.direct : SingBoxConfigBuilder.Tag.proxy
+        }
+        let config = SingBoxConfigBuilder.build(for: profile, options: options, policyRules: rules)
+        return String(decoding: try JSONSerialization.data(withJSONObject: config), as: UTF8.self)
+    }
+
+    private static func policyRules(_ policy: LanePolicy, outbound: (String) -> String) -> [[String: Any]] {
+        policy.flows.map { flow in
+            var rule = matchJSON(flow.match)
+            rule["outbound"] = outbound(flow.lane)
+            return rule
+        }
+    }
+
     private static func assemble(
         profiles: [ServerProfile],
         policy: LanePolicy?,
@@ -304,11 +324,7 @@ public enum LaneConfigBuilder {
         // математика приоритетов создала бы расхождение между тем, что
         // человек читает, и тем, что происходит.
         if let policy {
-            for flow in policy.flows {
-                var rule = matchJSON(flow.match)
-                rule["outbound"] = Tag.lane(flow.lane)
-                rules.append(rule)
-            }
+            rules += policyRules(policy, outbound: Tag.lane)
         } else {
             rules.append(["ip_is_private": true, "outbound": Tag.direct])
         }

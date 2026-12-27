@@ -188,6 +188,7 @@ public static class SingBoxConfigBuilder
     {
         ArgumentNullException.ThrowIfNull(profile);
         ArgumentNullException.ThrowIfNull(options);
+        ArgumentException.ThrowIfNullOrWhiteSpace(options.ClashSecret);
 
         if (!AllowedTunStacks.Contains(options.TunStack, StringComparer.Ordinal))
             throw new ArgumentException(
@@ -243,33 +244,26 @@ public static class SingBoxConfigBuilder
     public static string BuildJson(ServerProfile profile, Options options) =>
         JsonSerializer.Serialize(Build(profile, options), ConfigJsonOptions);
 
-    /// <summary>
-    /// Локальная конфигурация с mixed-инбаундом — чтобы проверить сервер, не
-    /// поднимая системный туннель. Ни маршрутов, ни адаптера: если сервер не
-    /// отвечает, об этом станет известно до того, как трогали сеть машины.
-    /// </summary>
-    public static string BuildProbeJson(ServerProfile profile, int listenPort, string? bindInterface = null)
+    /// <summary>Проверка доступности через API движка без входа для транзитного трафика.</summary>
+    public static string BuildProbeJson(ServerProfile profile, int listenPort, string secret, string? bindInterface = null)
     {
         ArgumentNullException.ThrowIfNull(profile);
+        ArgumentException.ThrowIfNullOrWhiteSpace(secret);
+        ArgumentOutOfRangeException.ThrowIfLessThan(listenPort, 1);
+        ArgumentOutOfRangeException.ThrowIfGreaterThan(listenPort, 65535);
 
         var proxy = Outbound(profile);
         if (!string.IsNullOrEmpty(bindInterface)) proxy["bind_interface"] = bindInterface;
 
-        var config = new Dictionary<string, object?>
+        var config = new
         {
-            ["log"] = new Dictionary<string, object?> { ["level"] = "error", ["timestamp"] = true },
-            ["inbounds"] = new object[]
+            log = new { level = "error", timestamp = true },
+            outbounds = new[] { proxy },
+            route = new { final = ProxyTag },
+            experimental = new
             {
-                new Dictionary<string, object?>
-                {
-                    ["type"] = "mixed",
-                    ["tag"] = "probe-in",
-                    ["listen"] = "127.0.0.1",
-                    ["listen_port"] = listenPort,
-                },
+                clash_api = new { external_controller = $"127.0.0.1:{listenPort}", secret },
             },
-            ["outbounds"] = new object[] { proxy },
-            ["route"] = new Dictionary<string, object?> { ["final"] = ProxyTag },
         };
 
         return JsonSerializer.Serialize(config, ConfigJsonOptions);
@@ -440,15 +434,30 @@ public static class SingBoxConfigBuilder
             _ => DirectTag,
         };
 
-        var key = rule.Match switch
+        // В sing-box 1.13 точное сравнение process_name и process_path учитывает
+        // регистр. В Windows имя часто отличается от введённого только регистром.
+        // Сопоставляем весь путь или последнее имя целиком, без шаблонов от пользователя.
+        var (key, value) = rule.Match switch
         {
-            RouteMatch.Cidr => "ip_cidr",
-            RouteMatch.Process => "process_name",
-            RouteMatch.ProcessPath => "process_path",
-            _ => "domain_suffix",
+            RouteMatch.Cidr => ("ip_cidr", rule.Value),
+            RouteMatch.Process => ("process_path_regex", @"(?i)(^|[\\/])" + Literal(rule.Value) + "$"),
+            RouteMatch.ProcessPath => ("process_path_regex", "(?i)^" + Literal(rule.Value.Replace('/', '\\')) + "$"),
+            _ => ("domain_suffix", rule.Value),
         };
 
-        return new Dictionary<string, object?> { [key] = new[] { rule.Value }, ["outbound"] = outbound };
+        return new Dictionary<string, object?> { [key] = new[] { value }, ["outbound"] = outbound };
+
+        // Экранируем только метасимволы, которые понимает regexp в Go.
+        static string Literal(string text)
+        {
+            var result = new System.Text.StringBuilder(text.Length);
+            foreach (var c in text)
+            {
+                if (@"\.+*?()|[]{}^$".Contains(c)) result.Append('\\');
+                result.Append(c);
+            }
+            return result.ToString();
+        }
     }
 
     /// <summary>

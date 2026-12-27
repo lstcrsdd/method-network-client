@@ -249,15 +249,26 @@ public class SingBoxConfigBuilderTests
     }
 
     [Fact]
+    public void Локальный_API_нельзя_поднять_без_ключа()
+    {
+        var profile = TestProfiles.Hysteria2();
+        Assert.Throws<ArgumentException>(() => SingBoxConfigBuilder.Build(profile,
+            new SingBoxConfigBuilder.Options { ClashSecret = " " }));
+        Assert.Throws<ArgumentException>(() => SingBoxConfigBuilder.BuildProbeJson(profile, 18080, " "));
+    }
+
+    [Fact]
     public void Пробная_конфигурация_не_трогает_сеть_машины()
     {
         // Ни адаптера, ни маршрутов: сервер проверяется до того, как что-то менялось.
-        using var doc = JsonDocument.Parse(SingBoxConfigBuilder.BuildProbeJson(TestProfiles.Hysteria2(), 18080));
+        using var doc = JsonDocument.Parse(SingBoxConfigBuilder.BuildProbeJson(TestProfiles.Hysteria2(), 18080, "test-secret", "Ethernet"));
         var root = doc.RootElement;
 
-        Assert.Equal("mixed", root.GetProperty("inbounds")[0].GetProperty("type").GetString());
-        Assert.Equal(18080, root.GetProperty("inbounds")[0].GetProperty("listen_port").GetInt32());
-        Assert.Equal("127.0.0.1", root.GetProperty("inbounds")[0].GetProperty("listen").GetString());
+        Assert.False(root.TryGetProperty("inbounds", out _));
+        var api = root.GetProperty("experimental").GetProperty("clash_api");
+        Assert.Equal("127.0.0.1:18080", api.GetProperty("external_controller").GetString());
+        Assert.Equal("test-secret", api.GetProperty("secret").GetString());
+        Assert.Equal("Ethernet", root.GetProperty("outbounds")[0].GetProperty("bind_interface").GetString());
         Assert.False(root.TryGetProperty("dns", out _));
         Assert.Equal("proxy", root.GetProperty("route").GetProperty("final").GetString());
     }

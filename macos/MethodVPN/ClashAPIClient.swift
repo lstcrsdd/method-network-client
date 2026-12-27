@@ -16,8 +16,8 @@ enum ClashAPIClient {
     }
 
     static func ping(
-        controller: String = "127.0.0.1:9090",
-        secret: String = SingBoxConfigBuilder.defaultOptions.clashSecret
+        controller: String,
+        secret: String
     ) async -> Bool {
         guard let request = request(path: "/version", controller: controller, secret: secret, timeout: 2) else { return false }
         do {
@@ -31,8 +31,8 @@ enum ClashAPIClient {
     /// Снимок суммарного трафика через `/connections`.
     /// Скорость считается на стороне вызывающего как дельта между снимками.
     static func fetchTraffic(
-        controller: String = "127.0.0.1:9090",
-        secret: String = SingBoxConfigBuilder.defaultOptions.clashSecret
+        controller: String,
+        secret: String
     ) async -> TrafficSnapshot? {
         guard let request = request(path: "/connections", controller: controller, secret: secret, timeout: 3) else { return nil }
         struct Response: Decodable {

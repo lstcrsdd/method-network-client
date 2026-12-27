@@ -7,6 +7,9 @@
 // version. See LICENSE for details.
 
 using System.Diagnostics;
+using System.Net;
+using System.Net.Http.Headers;
+using System.Text;
 using Method.Core.Core;
 using Xunit;
 
@@ -20,7 +23,7 @@ namespace Method.Core.Tests;
 /// незнакомое значение стека TUN — вылезает только при запуске. Раньше о таких
 /// вещах узнавали на живой машине по FATAL при подключении.</para>
 ///
-/// <para>Берётся пробная конфигурация: mixed-инбаунд на петле, без адаптера и без
+/// <para>Берётся пробная конфигурация: локальный API с ключом, без адаптера и без
 /// маршрутов. Она ничего не меняет в сети машины — поднимается локальный слушатель
 /// и через пару секунд гасится. Полную конфигурацию туннеля так не проверить: она
 /// требует прав и создаёт адаптер, то есть меняет сеть у того, кто гоняет тесты.</para>
@@ -43,13 +46,13 @@ public class EngineStartTests
     public async Task Движок_поднимается_с_нашей_конфигурацией(string profileName, int listenPort)
     {
         var profile = TestProfiles.All().First(p => p.Name == profileName);
-        var json = SingBoxConfigBuilder.BuildProbeJson(profile, listenPort);
+        var secret = Guid.NewGuid().ToString("N");
+        var json = SingBoxConfigBuilder.BuildProbeJson(profile, listenPort, secret);
 
-        var path = Path.Combine(Path.GetTempPath(), $"method-probe-{Guid.NewGuid():N}.json");
-        await File.WriteAllTextAsync(path, json);
-
-        using var process = Process.Start(new ProcessStartInfo(EngineLocator.Path, ["run", "-c", path])
+        using var process = Process.Start(new ProcessStartInfo(EngineLocator.Path, ["run", "-c", "stdin"])
         {
+            RedirectStandardInput = true,
+            StandardInputEncoding = new UTF8Encoding(false),
             RedirectStandardOutput = true,
             RedirectStandardError = true,
             UseShellExecute = false,
@@ -60,6 +63,8 @@ public class EngineStartTests
         {
             var stdout = process.StandardOutput.ReadToEndAsync();
             var stderr = process.StandardError.ReadToEndAsync();
+            await using (var input = process.StandardInput)
+                await input.WriteAsync(json);
 
             // Ждём по-простому: если движок жив, потоки вывода не закроются до его
             // смерти, и любое ожидание их чтения на успешном пути — вечное. Именно
@@ -67,14 +72,27 @@ public class EngineStartTests
             // а он ждал stderr, который ждал завершения процесса, который ждал Kill
             // в finally.
             var died = process.WaitForExit((int)Settle.TotalMilliseconds);
-            if (!died) return;
+            if (!died)
+            {
+                using var http = new HttpClient(new SocketsHttpHandler { UseProxy = false, AllowAutoRedirect = false })
+                {
+                    Timeout = TimeSpan.FromSeconds(3),
+                };
+                var endpoint = $"http://127.0.0.1:{listenPort}/version";
+                using var anonymous = await http.GetAsync(endpoint);
+                Assert.Equal(HttpStatusCode.Unauthorized, anonymous.StatusCode);
+                http.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", secret);
+                using var authenticated = await http.GetAsync(endpoint);
+                Assert.Equal(HttpStatusCode.OK, authenticated.StatusCode);
+                return;
+            }
 
             var exitCode = process.ExitCode;
             var details = (await stderr).Trim() + Environment.NewLine + (await stdout).Trim();
 
             Assert.Fail(
                 $"движок умер на конфигурации «{profileName}» (код {exitCode}).{Environment.NewLine}" +
-                $"{details}{Environment.NewLine}Конфигурация:{Environment.NewLine}{json}");
+                details);
         }
         finally
         {
@@ -87,8 +105,6 @@ public class EngineStartTests
                 }
             }
             catch (InvalidOperationException) { /* уже завершился */ }
-
-            try { File.Delete(path); } catch (IOException) { /* не критично */ }
         }
     }
 }

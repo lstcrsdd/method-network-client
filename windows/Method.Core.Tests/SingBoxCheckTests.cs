@@ -71,7 +71,7 @@ public class SingBoxCheckTests : IDisposable
     public void Движок_принимает_пробную_конфигурацию(string profileName)
     {
         var profile = TestProfiles.All().First(p => p.Name == profileName);
-        Check(SingBoxConfigBuilder.BuildProbeJson(profile, 18080), profileName + " (проба)");
+        Check(SingBoxConfigBuilder.BuildProbeJson(profile, 18080, "test-secret"), profileName + " (проба)");
     }
 
     [Fact]

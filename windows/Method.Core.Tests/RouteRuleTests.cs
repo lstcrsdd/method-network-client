@@ -7,6 +7,7 @@
 // version. See LICENSE for details.
 
 using System.Text.Json;
+using System.Text.RegularExpressions;
 using Method.Core.Core;
 using Method.Core.Models;
 using Method.Core.Storage;
@@ -91,22 +92,37 @@ public class RouteRuleTests
             [
                 RouteRule.TryParse("game.exe", RouteAim.Direct)!,
                 RouteRule.TryParse(@"C:\Program Files\App\app.exe", RouteAim.Tunnel)!,
+                RouteRule.TryParse("app [1]+(2).exe", RouteAim.Direct)!,
             ],
         });
 
         var rules = Rules(config);
 
-        Assert.Equal(new[] { "game.exe" }, rules[3]["process_name"]);
+        Regex Pattern(int i) => new(Assert.Single(Assert.IsType<string[]>(rules[i]["process_path_regex"])),
+            RegexOptions.CultureInvariant);
+        var name = Pattern(3);
+        Assert.Matches(name, @"C:\Games\GAME.EXE");
+        Assert.Matches(name, "Game.exe");
+        Assert.DoesNotMatch(name, @"C:\Games\OtherGame.exe");
+        Assert.DoesNotMatch(name, @"C:\Games\gameXexe");
+        Assert.DoesNotMatch(name, @"C:\game.exe\other.exe");
         Assert.Equal("direct", rules[3]["outbound"]);
 
-        Assert.Equal(new[] { @"C:\Program Files\App\app.exe" }, rules[4]["process_path"]);
+        var path = Pattern(4);
+        Assert.Matches(path, @"c:\program files\App\APP.EXE");
+        Assert.DoesNotMatch(path, @"D:\Program Files\App\app.exe");
+        Assert.DoesNotMatch(path, @"C:\Program Files\App\app.exe.bak");
         Assert.Equal("proxy", rules[4]["outbound"]);
+
+        var literal = Pattern(5);
+        Assert.Matches(literal, @"C:\Apps\App [1]+(2).exe");
+        Assert.DoesNotMatch(literal, @"C:\Apps\App 112.exe");
     }
 
     /// <summary>
     /// Движок принимает конфигурацию с правилами по процессам.
     ///
-    /// <para>Проверка не лишняя: схему <c>process_name</c> движок понимает не на
+    /// <para>Проверка не лишняя: схему <c>process_path_regex</c> движок понимает не на
     /// всех платформах, и узнать об этом на живом подключении означало бы
     /// «туннель не поднялся» без внятной причины. Здесь же отказ читается прямо
     /// из вывода <c>sing-box check</c>.</para>

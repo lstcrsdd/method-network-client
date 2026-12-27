@@ -445,6 +445,7 @@ final class MethodController: ObservableObject {
         // Конфиг собирается заново прямо сейчас, то есть с нынешними
         // правилами: расхождения между списком и поведением больше нет.
         policyPendingRestart = false
+        let sessionPolicy = policy
         connectTask = Task { [weak self] in
             guard let self else { return }
             // Обновление приложения ломает регистрацию демона: подпись ad-hoc
@@ -471,9 +472,9 @@ final class MethodController: ObservableObject {
             // На одной оси он бессмысленен: переключаться там не на что, а
             // лишний контур — лишний источник дребезга.
             if await self.laneModeAvailable() {
-                await self.connectWithLanes(epoch: epoch)
+                await self.connectWithLanes(epoch: epoch, policy: sessionPolicy)
             } else {
-                await self.connectWithFallback(epoch: epoch)
+                await self.connectWithFallback(epoch: epoch, policy: sessionPolicy)
             }
         }
     }
@@ -577,7 +578,11 @@ final class MethodController: ObservableObject {
         let axes = Set(storedProfiles.map(\.profile).filter(SubscriptionRefresh.isUsable)
             .map(LaneConfigBuilder.EvasionAxisKey.of))
         do {
-            try next.validate(availableAxes: axes)
+            if axes.count >= 2 {
+                try next.validate(availableAxes: axes)
+            } else {
+                try next.validateRouting()
+            }
         } catch {
             return error.localizedDescription
         }
@@ -598,6 +603,7 @@ final class MethodController: ObservableObject {
     func resetPolicy() {
         PolicyStore.reset()
         policy = .factory()
+        if state != .disconnected { policyPendingRestart = true }
     }
 
     /// Ставит защиту перед подъёмом туннеля.
@@ -685,9 +691,8 @@ final class MethodController: ObservableObject {
     /// поднимался свой туннель, и смена сервера означала обрыв всего. Здесь
     /// туннель один, внутри него объявлены все маршруты, сгруппированные по
     /// осям обхода, и смена маршрута — запрос к живому ядру.
-    private func connectWithLanes(epoch: Int) async {
+    private func connectWithLanes(epoch: Int, policy: LanePolicy) async {
         let usable = storedProfiles.map(\.profile).filter(SubscriptionRefresh.isUsable)
-        let policy = self.policy
 
         let plan: LaneConfigBuilder.Plan
         do {
@@ -724,7 +729,7 @@ final class MethodController: ObservableObject {
             // Режим полос не поднялся. Откатываемся на перебор кандидатов:
             // он умеет обходить нерабочие серверы по одному, и лучше рабочий
             // туннель без оркестра, чем никакого.
-            await connectWithFallback(epoch: epoch)
+            await connectWithFallback(epoch: epoch, policy: policy)
             return
         }
 
@@ -733,7 +738,7 @@ final class MethodController: ObservableObject {
         if Task.isCancelled { await stopTunnelAwait(); return }
         guard healthy else {
             await stopTunnelAwait()
-            await connectWithFallback(epoch: epoch)
+            await connectWithFallback(epoch: epoch, policy: policy)
             return
         }
 
@@ -754,7 +759,7 @@ final class MethodController: ObservableObject {
         )
     }
 
-    private func connectWithFallback(epoch: Int) async {
+    private func connectWithFallback(epoch: Int, policy: LanePolicy) async {
         let candidates = candidateOrder()
         guard !candidates.isEmpty else {
             state = .error("Нет серверов для подключения")
@@ -774,7 +779,9 @@ final class MethodController: ObservableObject {
                 ? "Пробуем \(index + 1) из \(candidates.count): \(profile.name)…"
                 : "Подключаемся: \(profile.name)…"
 
-            guard let config = try? SingBoxConfigBuilder.buildJSONString(for: profile, options: Self.singBoxOptions) else {
+            guard let config = try? LaneConfigBuilder.singleServerJSON(
+                profile: profile, policy: policy, options: Self.singBoxOptions
+            ) else {
                 // Считаем: если конфиг не собрался НИ РАЗУ, дело в данных
                 // подписки, а не в сети, и сообщать надо именно это.
                 configFailures += 1
