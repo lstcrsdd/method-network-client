@@ -81,9 +81,9 @@ Existing connections may need to reconnect after a failure.
 
 | Platform | Version in source | Target |
 |---|---|---|
-| [Android](android/) | 1.1.2 | Android 8+, arm64-v8a |
-| [macOS](macos/) | 1.0.2 | macOS 14+, Apple Silicon |
-| [Windows](windows/) | 1.0.8 | Windows 10 1809 or later, x64 |
+| [Android](android/) | [1.1.3](https://github.com/lstcrsdd/method-network-client/releases/tag/android-v1.1.3) | Android 8+, arm64-v8a |
+| [macOS](macos/) | [1.0.4](https://github.com/lstcrsdd/method-network-client/releases/tag/method-macos-v1.0.4) | macOS 14+, Apple Silicon |
+| [Windows](windows/) | [1.0.10](https://github.com/lstcrsdd/method-network-client/releases/tag/method-windows-v1.0.10) | Windows 10 1809 or later, x64 |
 
 **Android 1.1.0 uses a new signing key.** Save your subscription links and settings before uninstalling 1.0.0. [Installation notes](android/RELEASE-NOTES.md).
 

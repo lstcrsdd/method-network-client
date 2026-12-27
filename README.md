@@ -84,9 +84,9 @@ flowchart TD
 
 | Платформа | Версия в исходниках | Требования |
 |---|---|---|
-| [Android](android/) | 1.1.2 | Android 8+, arm64-v8a |
-| [macOS](macos/) | 1.0.3 | macOS 14+, Apple Silicon |
-| [Windows](windows/) | 1.0.9 | Windows 10 1809 и новее, x64 |
+| [Android](android/) | [1.1.3](https://github.com/lstcrsdd/method-network-client/releases/tag/android-v1.1.3) | Android 8+, arm64-v8a |
+| [macOS](macos/) | [1.0.4](https://github.com/lstcrsdd/method-network-client/releases/tag/method-macos-v1.0.4) | macOS 14+, Apple Silicon |
+| [Windows](windows/) | [1.0.10](https://github.com/lstcrsdd/method-network-client/releases/tag/method-windows-v1.0.10) | Windows 10 1809 и новее, x64 |
 
 **В Android 1.1.0 сменился ключ подписи.** До удаления 1.0.0 сохраните ссылки на подписки и настройки. [Порядок переустановки](android/RELEASE-NOTES.md).
 
