@@ -67,6 +67,49 @@ struct SplitRoutingTests {
             _ = try single(invalid)
             preconditionFailure("Принято правило без полосы")
         } catch LanePolicy.ValidationError.unknownLane {}
+        for matcher in [LanePolicy.Match.port([]), .port([443, 0]), .port([65536]),
+                        .processName([" "]), .domainSuffix(["example.org", ""])] {
+            invalid = policy
+            invalid.flows[0].match = matcher
+            do { _ = try single(invalid); preconditionFailure("Принято некорректное исключение") }
+            catch LanePolicy.ValidationError.invalidMatcher {}
+        }
+        struct Case: Decodable {
+            let tunnel, direct: String
+            let keywords: [String]
+            let expected: String?
+        }
+        let file = URL(fileURLWithPath: CommandLine.arguments[2])
+        let cases = try JSONDecoder().decode([Case].self, from: Data(contentsOf: file))
+        for (index, item) in cases.enumerated() {
+            let custom = LanePolicy(lanes: [
+                .init(id: item.tunnel, title: "VPN"),
+                .init(id: item.direct, title: "Direct", allowsDirect: true, justification: "Local service"),
+            ], flows: [.init(match: .domainKeyword(item.keywords), lane: item.direct)], defaultLane: item.tunnel)
+            func multi() throws -> LaneConfigBuilder.Plan {
+                try LaneConfigBuilder.build(profiles: [server, backup], policy: custom, options: options)
+            }
+            guard let expected = item.expected else {
+                do { _ = try multi(); preconditionFailure("Пустое правило принято") }
+                catch LanePolicy.ValidationError.invalidMatcher {}
+                do { _ = try single(custom); preconditionFailure("Пустое правило принято") }
+                catch LanePolicy.ValidationError.invalidMatcher {}
+                continue
+            }
+            let plan = try multi()
+            precondition(plan.defaultLaneTag == expected)
+            let route = plan.config["route"] as! Object
+            precondition(route["final"] as? String == expected)
+            let dns = plan.config["dns"] as! Object
+            precondition(dns["final"] as? String == "remote")
+            let servers = dns["servers"] as! [Object]
+            let remote = servers.first { $0["tag"] as? String == "remote" }
+            precondition(remote?["detour"] as? String == expected)
+            precondition(plan.lanes[expected]?.contains("OUT_direct") == false)
+            precondition(plan.lanes[expected]?.contains("OUT_block") == true)
+            let path = URL(fileURLWithPath: CommandLine.arguments[1]).appendingPathComponent("lane-\(index).json")
+            try JSONSerialization.data(withJSONObject: plan.config).write(to: path)
+        }
         print("Проверены исключения, приоритет правил и защищённый маршрут по умолчанию.")
     }
 }

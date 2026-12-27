@@ -159,14 +159,14 @@ struct RootView: View {
             // заголовке окна и в боковой панели, а третий раз он спорил с
             // кольцом за внимание. Отступ сверху держит Spacer выше.
             ConnectButton(
-                title: connectTitle,
+                title: controller.connectionAction,
                 isConnected: controller.isConnected,
                 isConnecting: controller.state == .connecting,
                 action: { controller.toggleConnection() }
             )
             .background(ConnectAura(isConnected: controller.isConnected, isConnecting: controller.state == .connecting))
-            .disabled(controller.selected == nil)
-            .opacity(controller.selected == nil ? 0.5 : 1)
+            .disabled(!controller.canToggleConnection)
+            .opacity(controller.canToggleConnection ? 1 : 0.5)
 
             // Действующий маршрут важнее выбранного: человек смотрит сюда,
             // чтобы понять, где он сейчас, а не что нажал десять минут назад.
@@ -458,14 +458,8 @@ struct RootView: View {
         }
     }
 
-    private var connectTitle: String {
-        switch controller.state {
-        case .connected: return "Отключить"
-        case .connecting: return "Подключение…"
-        default: return "Подключить"
-        }
-    }
     private var statusLabel: String {
+        if controller.isStopping { return "Отключение…" }
         if controller.isFailingOver { return "Переключение…" }
         switch controller.state {
         case .connected: return "Защищено"

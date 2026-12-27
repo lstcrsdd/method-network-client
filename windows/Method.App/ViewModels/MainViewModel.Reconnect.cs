@@ -199,12 +199,13 @@ public sealed partial class MainViewModel
 
         try
         {
-            var (ok, error) = await TunnelClient.ReconnectAsync().ConfigureAwait(true);
+            var (ok, error, warning) = await TunnelClient.ReconnectAsync().ConfigureAwait(true);
 
             if (ok)
             {
                 State = ConnectionState.Connected;
-                Detail = null;
+                Detail = warning;
+                if (warning is not null) WorkJournal.Add("Защита", warning, JournalOutcome.Warning);
                 await RefreshExternalIpAsync().ConfigureAwait(true);
             }
             else

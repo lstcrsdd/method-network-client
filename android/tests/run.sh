@@ -5,7 +5,7 @@ cd "$(dirname "$0")/.."
 src=app/src/main/java/network/method/client
 out="$(mktemp -d)"
 trap 'rm -rf "$out"' EXIT
-javac -encoding UTF-8 -cp "$JSON_JAR" -d "$out" "$src"/{AppRouting,TunnelAccess,ApiSecret,PreferredRoutes}.java tests/*Test.java
-for test in AppRoutingTest TunnelAccessTest PreferredRoutesTest; do
+javac -encoding UTF-8 -cp "$JSON_JAR" -d "$out" "$src"/{AppRouting,TunnelAccess,ApiSecret,PhysicalNetworkChoice,PreferredRoutes,Store,Subscriptions}.java tests/stubs/*.java tests/*Test.java
+for test in StoreTest SubscriptionsTest AppRoutingTest TunnelAccessTest PreferredRoutesTest PhysicalNetworkChoiceTest; do
     java -cp "$out:$JSON_JAR" "network.method.client.$test"
 done

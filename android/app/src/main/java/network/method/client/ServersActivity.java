@@ -235,7 +235,7 @@ public final class ServersActivity extends Activity {
             Deco.tappable(refresh, 100f);
             refresh.setOnClickListener(v -> {
                 toast("обновляю…");
-                worker.execute(() -> addFrom(src.optString("url")));
+                addFrom(src.optString("url"));
             });
             card.addView(refresh);
         }
@@ -466,7 +466,7 @@ public final class ServersActivity extends Activity {
                 .setView(field)
                 .setPositiveButton("Добавить", (d, w) -> {
                     String text = field.getText().toString().trim();
-                    if (!text.isEmpty()) worker.execute(() -> addFrom(text));
+                    if (!text.isEmpty()) addFrom(text);
                 })
                 .setNeutralButton("Забыть все", (d, w) -> confirmForget())
                 .setNegativeButton("Отмена", null)
@@ -502,6 +502,7 @@ public final class ServersActivity extends Activity {
      * иначе одна недоступная ссылка лишала бы человека обновления целиком.
      */
     private void refreshSubscriptions() {
+        Store.PendingImport pending = store.beginImport();
         java.util.List<String> urls = store.subscriptions();
         if (urls.isEmpty()) {
             toast("подписка не задана — добавьте её адрес");
@@ -512,7 +513,7 @@ public final class ServersActivity extends Activity {
             int added = 0, failed = 0;
             for (String url : urls) {
                 try {
-                    Store.Result r = store.add(Subscriptions.fetch(url), url);
+                    Store.Result r = pending.add(url);
                     if (r.ok) added += r.added; else failed++;
                 } catch (Throwable t) {
                     Log.w(TAG, "сбой обновления: " + t.getClass().getSimpleName());
@@ -527,23 +528,16 @@ public final class ServersActivity extends Activity {
     }
 
     private void addFrom(String text) {
-        try {
-            String payload = text;
-            String source = null;
-            if (text.startsWith("http://") || text.startsWith("https://")) {
-                payload = Subscriptions.fetch(text);
-                source = text;
-            }
-            Store.Result r = store.add(payload, source);
+        Store.PendingImport pending = store.beginImport();
+        worker.execute(() -> {
+            Store.Result r = pending.add(text);
             toast(r.ok
                     ? "добавлено " + r.added + " "
                         + Ui.plural(r.added, "узел", "узла", "узлов")
                         + (r.rejected > 0 ? ", негодных строк: " + r.rejected : "")
                     : "не вышло: " + r.message);
             ui.post(() -> { if (!isDestroyed()) rebuild(); });
-        } catch (Throwable t) {
-            toast("ошибка: " + t.getMessage());
-        }
+        });
     }
 
     private void toast(String text) {

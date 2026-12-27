@@ -26,45 +26,30 @@ public class HelperLogTests : IDisposable
         GC.SuppressFinalize(this);
     }
 
-    [Fact]
-    public void Путь_к_программе_остаётся_одним_именем()
+    [Theory]
+    [InlineData(@"INFO router: found process path: C:\Users\Иван Иванов\Каталог\Some App.exe")]
+    [InlineData(@"копирование C:\Program Files\Method\sing-box.exe в D:\врем\sing-box.exe")]
+    [InlineData("outbound/hysteria2[proxy]: outbound connection to 192.0.2.1:443")]
+    [InlineData("INFO dns: exchanged sensitive.example AAAA 2001:db8::1")]
+    public void События_приложений_и_соединений_не_пишутся(string line)
     {
         var log = new HelperLog(_path);
-
-        log.WriteEngine(
-            @"INFO router: found process path: C:\Users\ivan\AppData\Local\Discord\app-1.0.9256\Discord.exe");
-
-        var written = File.ReadAllText(_path);
-
-        Assert.Contains("Discord.exe", written, StringComparison.Ordinal);
-        Assert.DoesNotContain(@"C:\Users\ivan", written, StringComparison.Ordinal);
-        Assert.DoesNotContain("AppData", written, StringComparison.Ordinal);
+        log.WriteEngine(line);
+        Assert.False(File.Exists(_path));
     }
 
-    [Fact]
-    public void Несколько_путей_в_строке_чистятся_все()
+    [Theory]
+    [InlineData("FATAL adapter already exists: 192.0.2.1", HelperLog.AdapterConflict)]
+    [InlineData("ERROR DNS timeout: sensitive.example [2001:db8::1]", "превышено время ожидания")]
+    [InlineData(@"WARN permission denied C:\Users\User Name\Secret App.exe", "отказано в доступе")]
+    [InlineData("ERROR https://panel.example/sub?token=test-only", "подробности скрыты для защиты данных")]
+    [InlineData("FATAL unknown key: synthetic-secret\ninjected", "подробности скрыты для защиты данных")]
+    public void Вместо_вывода_ядра_остаётся_только_причина(string line, string reason)
     {
         var log = new HelperLog(_path);
-
-        log.WriteEngine(@"копирование C:\Program Files\Method\sing-box.exe в D:\врем\sing-box.exe");
-
-        var written = File.ReadAllText(_path);
-
-        Assert.DoesNotContain(@"C:\Program", written, StringComparison.Ordinal);
-        Assert.DoesNotContain(@"D:\врем", written, StringComparison.Ordinal);
-        Assert.Contains("sing-box.exe", written, StringComparison.Ordinal);
-    }
-
-    [Fact]
-    public void Обычный_текст_не_страдает()
-    {
-        // Чистка не должна съедать осмысленные записи: адреса, коды, время.
-        var log = new HelperLog(_path);
-
-        log.WriteEngine("outbound/hysteria2[proxy]: outbound connection to 149.154.167.41:443");
-
-        Assert.Contains(
-            "outbound connection to 149.154.167.41:443", File.ReadAllText(_path), StringComparison.Ordinal);
+        log.WriteEngine(line);
+        Assert.Equal(reason, HelperLog.EngineDiagnostic(line));
+        Assert.EndsWith("движок| " + reason, Assert.Single(File.ReadAllLines(_path)), StringComparison.Ordinal);
     }
 
     [Fact]

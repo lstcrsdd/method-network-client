@@ -23,8 +23,27 @@ namespace Method.Core.Subscriptions;
 /// именами по очереди — сначала теми, кому отдают формат нашего же движка
 /// (меньше всего потерь при разборе), потом откатываемся на обычные ссылки.</para>
 /// </summary>
-public sealed class SubscriptionService(HttpClient http, IDeviceIdentity device)
+public sealed class SubscriptionService
 {
+    private readonly HttpClient _http;
+    private readonly IDeviceIdentity _device;
+
+    public SubscriptionService(SocketsHttpHandler handler, IDeviceIdentity device)
+    {
+        // Автопереход .NET пересылает нестандартные заголовки даже другому сайту.
+        // Не храним и общие для разных подписок cookies.
+        handler.AllowAutoRedirect = false;
+        handler.UseCookies = false;
+        _http = new HttpClient(handler);
+        _device = device;
+    }
+
+    internal SubscriptionService(HttpClient http, IDeviceIdentity device)
+    {
+        _http = http;
+        _device = device;
+    }
+
     /// <summary>
     /// Имена клиентов по порядку надёжности формата, который на них отдают.
     /// </summary>
@@ -55,7 +74,8 @@ public sealed class SubscriptionService(HttpClient http, IDeviceIdentity device)
             {
                 // Сообщение провайдера от имени клиента не зависит — пробовать
                 // другое имя незачем.
-                if (e.Failure is SubscriptionFailure.ProviderMessage or SubscriptionFailure.TooLarge) throw;
+                if (e.Failure is SubscriptionFailure.ProviderMessage or SubscriptionFailure.TooLarge
+                    or SubscriptionFailure.InvalidAddress) throw;
                 last = e;
             }
         }
@@ -63,29 +83,65 @@ public sealed class SubscriptionService(HttpClient http, IDeviceIdentity device)
         throw last;
     }
 
-    private async Task<SubscriptionFetchResult> FetchOnceAsync(string url, string userAgent, CancellationToken ct)
+    private void AddDeviceHeaders(HttpRequestMessage request)
     {
-        using var request = new HttpRequestMessage(HttpMethod.Get, ResolveUrl(url));
-        request.Headers.TryAddWithoutValidation("User-Agent", userAgent);
-
         // Панели читают идентификатор из разных заголовков, и единого стандарта
         // нет. Шлём все известные: лишний заголовок панель проигнорирует, а
         // недостающий стоит человеку отказа в выдаче конфигурации.
-        foreach (var name in new[] { "X-HWID", "HWID", "Hwid", "X-Method-HWID", "X-Device-HWID", "X-Client-HWID" })
-            request.Headers.TryAddWithoutValidation(name, device.Hwid);
+        foreach (var name in new[] { "X-HWID", "HWID", "X-Method-HWID", "X-Device-HWID", "X-Client-HWID" })
+            request.Headers.TryAddWithoutValidation(name, _device.Hwid);
 
-        request.Headers.TryAddWithoutValidation("X-Device-ID", device.ShortHwid);
-        request.Headers.TryAddWithoutValidation("X-Device-Name", device.DeviceName);
-        request.Headers.TryAddWithoutValidation("X-Device-Platform", device.Platform);
-        request.Headers.TryAddWithoutValidation("X-Method-HWID-Hash", device.HashedHwid);
+        request.Headers.TryAddWithoutValidation("X-Device-ID", _device.ShortHwid);
+        // Стандартный обработчик .NET отвергает весь запрос из-за не-ASCII имени ПК.
+        var deviceName = _device.DeviceName;
+        if (deviceName.All(c => c is >= ' ' and <= '~'))
+            request.Headers.TryAddWithoutValidation("X-Device-Name", deviceName);
+        request.Headers.TryAddWithoutValidation("X-Device-Platform", _device.Platform);
+        request.Headers.TryAddWithoutValidation("X-Method-HWID-Hash", _device.HashedHwid);
+    }
 
+    private async Task<HttpResponseMessage> SendAsync(string url, string userAgent, CancellationToken ct)
+    {
+        var (uri, hasDeviceInUrl) = ResolveUrl(url);
+        var sendDevice = uri.Scheme == Uri.UriSchemeHttps;
+        for (var redirects = 0; ; redirects++)
+        {
+            using var request = new HttpRequestMessage(HttpMethod.Get, uri);
+            request.Headers.TryAddWithoutValidation("User-Agent", userAgent);
+            if (sendDevice) AddDeviceHeaders(request);
+            var response = await _http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, ct)
+                .ConfigureAwait(false);
+            if ((int)response.StatusCode is not (300 or 301 or 302 or 303 or 307 or 308)) return response;
+
+            using (response)
+            {
+                if (redirects >= 5)
+                    throw SubscriptionException.InvalidAddress("слишком много перенаправлений");
+                if (response.Headers.Location is not { } location || !Uri.TryCreate(uri, location, out var next)
+                    || !IsWebAddress(next) || (uri.Scheme == Uri.UriSchemeHttps && next.Scheme != uri.Scheme))
+                    throw SubscriptionException.InvalidAddress("недопустимое перенаправление");
+
+                // После ухода с исходного сайта не возвращаем заголовки даже при переходе обратно.
+                // В шаблонном адресе сам путь или запрос уже содержит идентификатор.
+                if (next.Scheme != uri.Scheme || next.IdnHost != uri.IdnHost || next.Port != uri.Port)
+                {
+                    if (hasDeviceInUrl)
+                        throw SubscriptionException.InvalidAddress("ссылка с HWID перенаправляет на другой сайт");
+                    sendDevice = false;
+                }
+                uri = next;
+            }
+        }
+    }
+
+    private async Task<SubscriptionFetchResult> FetchOnceAsync(string url, string userAgent, CancellationToken ct)
+    {
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
         timeout.CancelAfter(TimeSpan.FromSeconds(15));
 
         try
         {
-            using var response = await http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead,
-                timeout.Token).ConfigureAwait(false);
+            using var response = await SendAsync(url, userAgent, timeout.Token).ConfigureAwait(false);
             const int limit = 8 * 1024 * 1024;
             if (response.Content.Headers.ContentLength > limit) throw SubscriptionException.TooLarge();
             await using var stream = await response.Content.ReadAsStreamAsync(timeout.Token).ConfigureAwait(false);
@@ -652,24 +708,30 @@ public sealed class SubscriptionService(HttpClient http, IDeviceIdentity device)
         var value = raw?.Trim();
         if (string.IsNullOrEmpty(value)) return null;
 
-        if (!Uri.TryCreate(value, UriKind.Absolute, out var uri)) return null;
-        if (uri.Scheme is not ("http" or "https")) return null;
-        if (string.IsNullOrEmpty(uri.Host)) return null;
+        if (!Uri.TryCreate(value, UriKind.Absolute, out var uri) || !IsWebAddress(uri)) return null;
 
         return uri.ToString();
     }
 
-    /// <summary>
-    /// Некоторые панели выдают подписку по адресу с подстановкой устройства.
-    /// </summary>
-    private string ResolveUrl(string url)
+    private static bool IsWebAddress(Uri uri) =>
+        uri.Scheme is "http" or "https" && uri.Host.Length > 0 && uri.UserInfo.Length == 0;
+
+    // Заменяем только сами шаблоны, не декодируя подписанный путь или запрос целиком.
+    private static readonly string[] DevicePlaceholders =
+        ["{hwid}", "{device_id}", "{deviceId}", "%7Bhwid%7D", "%7Bdevice_id%7D", "%7BdeviceId%7D"];
+
+    private (Uri Uri, bool HasDeviceInUrl) ResolveUrl(string url)
     {
-        string[] placeholders = ["{hwid}", "{HWID}", "{device_id}", "{DEVICE_ID}", "{deviceId}", "{DEVICEID}"];
+        if (!Uri.TryCreate(url, UriKind.Absolute, out var uri) || !IsWebAddress(uri))
+            throw SubscriptionException.InvalidAddress("некорректный адрес подписки");
+        if (!DevicePlaceholders.Any(p => url.Contains(p, StringComparison.OrdinalIgnoreCase))) return (uri, false);
+        if (uri.Scheme != Uri.UriSchemeHttps)
+            throw SubscriptionException.InvalidAddress("для ссылки с HWID нужен HTTPS");
 
-        foreach (var placeholder in placeholders)
-            url = url.Replace(placeholder, device.Hwid, StringComparison.Ordinal);
+        foreach (var placeholder in DevicePlaceholders)
+            url = url.Replace(placeholder, _device.Hwid, StringComparison.OrdinalIgnoreCase);
 
-        return url;
+        return (new Uri(url), true);
     }
 
     private static string? ExtractFilename(string? disposition)

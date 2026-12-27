@@ -29,7 +29,13 @@ class HelperService: NSObject, MethodVPNHelperProtocol {
         // отвечает» от «демон отвечает, но старый». NSXPC молча отбрасывает
         // неизвестный селектор, и без этого маркера оба случая выглядят
         // одинаково — зависанием (CLAUDE.md §7.1).
-        reply("1.0.0 (Method Helper) \(methodVPNHelperRevisionPrefix)\(methodVPNHelperProtocolRevision)")
+        let pf = PacketFilterKillSwitch.methodClient.hasActiveRules ? 1 : 0
+        let application = Bundle.main.executableURL.flatMap { AppBundleLocator.appBundleURL(from: $0) }
+            .flatMap { Bundle(url: $0) }
+        let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String
+            ?? application?.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String
+            ?? "unknown"
+        reply("\(version) (Method Helper) \(methodVPNHelperRevisionPrefix)\(methodVPNHelperProtocolRevision) pf=\(pf)")
     }
 
     func startTunnel(config: String, withReply rawReply: @escaping (Bool, String?) -> Void) {
@@ -89,14 +95,32 @@ class HelperService: NSObject, MethodVPNHelperProtocol {
     func stopTunnel(withReply rawReply: @escaping (Bool, String?) -> Void) {
         let reply = Self.once(rawReply)
         SingboxRunner.shared.stop()
-        PacketFilterKillSwitch.methodClient.disable()
         // Отвечаем правдой: если процесс всё ещё жив (не поддался даже
         // SIGKILL), клиент обязан узнать об этом, а не увидеть «отключено».
         let stillRunning = SingboxRunner.shared.isRunning
         if stillRunning {
             os_log("stopTunnel: ядро не остановилось", log: logger, type: .error)
+            reply(false, "Ядро sing-box не остановилось")
+            return
         }
-        reply(!stillRunning, stillRunning ? "Ядро sing-box не остановилось" : nil)
+        do {
+            try PacketFilterKillSwitch.methodClient.disable()
+            reply(true, nil)
+        } catch {
+            reply(false, "Не удалось снять защиту сети. Повторите отключение.")
+        }
+    }
+
+    /// Ядро останавливается без изменения PF. Можно сменить интерфейс и
+    /// адреса узлов после снятия маршрутов utun.
+    func pauseTunnel(withReply reply: @escaping (Bool, String?) -> Void) {
+        guard PacketFilterKillSwitch.methodClient.hasActiveRules else {
+            reply(false, "Не удалось подтвердить защиту сети.")
+            return
+        }
+        SingboxRunner.shared.stop()
+        let ok = !SingboxRunner.shared.isRunning && PacketFilterKillSwitch.methodClient.hasActiveRules
+        reply(ok, ok ? nil : "Не удалось подтвердить остановку ядра с сохранением защиты.")
     }
 
     func reconnectTunnel(withReply rawReply: @escaping (Bool, String?) -> Void) {

@@ -194,7 +194,7 @@ public final class MainActivity extends Activity {
                 .setView(field)
                 .setPositiveButton("Добавить", (d, w) -> {
                     String text = field.getText().toString().trim();
-                    if (!text.isEmpty()) worker.execute(() -> addFrom(text));
+                    if (!text.isEmpty()) addFrom(text);
                 })
                 .setNeutralButton("Забыть все", (d, w) -> {
                     store.clear();
@@ -205,21 +205,14 @@ public final class MainActivity extends Activity {
     }
 
     private void addFrom(String text) {
-        try {
-            String payload = text;
-            String source = null;
-            if (text.startsWith("http://") || text.startsWith("https://")) {
-                payload = Subscriptions.fetch(text);
-                source = text;
-            }
-            Store.Result r = store.add(payload, source);
+        Store.PendingImport pending = store.beginImport();
+        worker.execute(() -> {
+            Store.Result r = pending.add(text);
             toast(r.ok
                     ? "добавлено узлов: " + r.added
                         + (r.rejected > 0 ? ", негодных строк: " + r.rejected : "")
                     : "не вышло: " + r.message);
-        } catch (Throwable t) {
-            toast("ошибка: " + t.getMessage());
-        }
+        });
     }
 
     private void toggle() {

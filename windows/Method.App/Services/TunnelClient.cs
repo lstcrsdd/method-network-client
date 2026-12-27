@@ -69,13 +69,13 @@ public static class TunnelClient
             : (response.Ok, response.Error, response.Warning);
     }
 
-    public static async Task<(bool Ok, string? Error)> ReconnectAsync()
+    public static async Task<(bool Ok, string? Error, string? Warning)> ReconnectAsync()
     {
         var response = await SendAsync(new Ipc.Request { Cmd = "reconnect" }, 8000, StartTotalMs).ConfigureAwait(false);
 
         return response is null
-            ? (false, "привилегированная часть недоступна")
-            : (response.Ok, response.Error);
+            ? (false, "привилегированная часть недоступна", null)
+            : (response.Ok, response.Error, response.Warning);
     }
 
     /// <summary>

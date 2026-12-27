@@ -1,0 +1,49 @@
+name: Routing and privacy tests
+on:
+  pull_request:
+    paths:
+      - 'core/**'
+      - 'android/**'
+      - 'macos/**'
+      - 'tests/**'
+      - '.github/workflows/quality.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  core-android:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - name: Rust workspace
+        run: cargo test --workspace --locked --manifest-path core/Cargo.toml
+      - name: Android JVM tests
+        shell: bash
+        run: |
+          export JSON_JAR="$RUNNER_TEMP/org-json.jar"
+          curl -fsSL --retry 3 --proto '=https' -o "$JSON_JAR" \
+            https://repo.maven.apache.org/maven2/org/json/json/20250517/json-20250517.jar
+          echo "3ea61b2a06e31edf1c91134fe9106b0ebb16628be169f3db75bc7a2b06b45796  $JSON_JAR" | sha256sum -c -
+          android/tests/run.sh
+
+  swift:
+    runs-on: macos-15
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - name: Verify the pinned macOS dependencies
+        run: macos/Scripts/bootstrap.sh
+      - name: Subscriptions, split routing and helper lifecycle
+        shell: bash
+        run: |
+          macos/Scripts/test-subscriptions.sh
+          macos/Scripts/test-split-routing.sh
+          macos/Scripts/test-helper-lifecycle.sh
+          macos/Scripts/test-packet-filter.sh

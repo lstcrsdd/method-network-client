@@ -7,7 +7,6 @@
 // version. See LICENSE for details.
 
 using System.Globalization;
-using System.Text.RegularExpressions;
 
 namespace Method.Core.Tunnel;
 
@@ -23,7 +22,7 @@ namespace Method.Core.Tunnel;
 /// ключи Reality и секреты обфускации. Ошибку писать обязательно, сам конфиг —
 /// никогда.</para>
 /// </summary>
-public sealed partial class HelperLog
+public sealed class HelperLog
 {
     private readonly object _lock = new();
     private readonly string _path;
@@ -67,22 +66,32 @@ public sealed partial class HelperLog
         }
     }
 
-    /// <summary>
-    /// Строка вывода самого движка. Помечается, чтобы отличать от наших записей,
-    /// и очищается от путей: движок называет программу, открывшую соединение,
-    /// полным путём — вместе с именем пользователя и тем, где у него что лежит.
-    /// Журнал попадает в чужие руки при первом же разборе неполадки, и такой
-    /// подробности там быть не должно.
-    /// </summary>
-    public void WriteEngine(string line) => Write("движок| " + Clean(line));
+    // В свободном тексте бывают адреса, имена процессов, параметры профиля
+    // и URL с ключами. Сохраняем только локально заданные категории ошибок.
+    public const string AdapterConflict = "виртуальный адаптер уже существует";
 
-    /// <summary>
-    /// Оставить от пути только имя файла: полный путь — это и кто человек, и что
-    /// у него установлено, а для разбора хватает имени программы.
-    /// </summary>
-    internal static string Clean(string line) =>
-        // Лог движка содержит путь Windows и при разборе на другой ОС.
-        WindowsPath().Replace(line, match => System.IO.Path.GetFileName(match.Value.Replace('\\', '/')));
+    public void WriteEngine(string line)
+    {
+        if (line.Contains("ERROR", StringComparison.Ordinal) ||
+            line.Contains("FATAL", StringComparison.Ordinal) ||
+            line.Contains("WARN", StringComparison.Ordinal))
+            Write("движок| " + EngineDiagnostic(line));
+    }
+
+    public static string EngineDiagnostic(string output)
+    {
+        bool Has(string text) => output.Contains(text, StringComparison.OrdinalIgnoreCase);
+        if (Has("already exists")) return AdapterConflict;
+        if (Has("access is denied") || Has("permission denied")) return "отказано в доступе";
+        if (Has("address already in use")) return "локальный адрес занят";
+        if (Has("wintun")) return "ошибка драйвера Wintun";
+        if (Has("certificate") || Has("x509")) return "ошибка проверки сертификата";
+        if (Has("timeout") || Has("timed out")) return "превышено время ожидания";
+        if (Has("connection refused")) return "соединение отклонено";
+        if (Has("no such host")) return "имя узла не разрешено";
+        if (Has("unreachable")) return "сеть или узел недоступны";
+        return "подробности скрыты для защиты данных";
+    }
 
     private static void TryWriteFallback(string message)
     {
@@ -92,13 +101,4 @@ public sealed partial class HelperLog
 
     public override string ToString() =>
         string.Create(CultureInfo.InvariantCulture, $"HelperLog({_path})");
-
-    /// <summary>
-    /// Путь Windows: буква диска, двоеточие, дальше до пробела или кавычки.
-    /// Сетевые пути (два ведущих слэша) сюда не попадают нарочно — в выводе
-    /// движка их не бывает, а выражение, ловящее всё подряд, рано или поздно
-    /// съест кусок обычного текста.
-    /// </summary>
-    [GeneratedRegex("""[A-Za-z]:\\[^\s"]+""")]
-    private static partial Regex WindowsPath();
 }

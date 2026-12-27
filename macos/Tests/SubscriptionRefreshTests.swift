@@ -8,6 +8,7 @@ struct SubscriptionRefreshTests {
     }
 
     static func main() throws {
+        try redirectTests()
         let file = URL(fileURLWithPath: CommandLine.arguments[1])
         let fixture = try JSONDecoder().decode(Fixture.self, from: Data(contentsOf: file))
         let old = try fixture.before.map(ShareLinkParser.parse)
@@ -53,5 +54,50 @@ struct SubscriptionRefreshTests {
         let transport = outbound["transport"] as? [String: String]
         precondition(transport == ["type": "grpc", "service_name": "svc"] && outbound["flow"] == nil)
         print("Desktop refresh v1 — Swift OK")
+    }
+
+    static func redirectTests() throws {
+        typealias Download = SubscriptionService.Download
+        func start(_ url: String) throws -> Download {
+            try Download(URL(string: url)!, hwid: "TEST-ID")
+        }
+        func expectRejected(_ action: () throws -> Void) throws {
+            do { try action(); preconditionFailure("Accepted an unsafe subscription URL") }
+            catch SubscriptionService.FetchError.invalidAddress {}
+        }
+        func check(_ source: Download, device: Bool) {
+            let request = source.request(userAgent: "Test") {
+                precondition(device, "Accessed device identity without permission")
+                return ["X-HWID": "TEST-ID", "X-Device-Name": "Test"]
+            }
+            precondition(request.value(forHTTPHeaderField: "User-Agent") == "Test")
+            for name in ["X-HWID", "X-Device-Name"] {
+                precondition((request.value(forHTTPHeaderField: name) != nil) == device)
+            }
+        }
+        var source = try start("https://panel.example/sub")
+        try source.follow("/update")
+        try source.follow("https://PANEL.example:443/file")
+        check(source, device: true)
+        try source.follow("https://panel.example:8443/cdn")
+        check(source, device: false)
+        try source.follow("https://panel.example/sub")
+        check(source, device: false)
+        try source.follow("//files.example/test")
+        check(source, device: false)
+        try expectRejected { try source.follow("/six") }
+        var local = try start("http://localhost/test")
+        check(local, device: false)
+        try local.follow("https://panel.example/test")
+        check(local, device: false)
+        try expectRejected { try local.follow("http://panel.example/test") }
+        try expectRejected { try local.follow("https://user@panel.example/") }
+        try expectRejected { try local.follow("file:///tmp/test") }
+        try expectRejected { try local.follow(nil) }
+        try expectRejected { _ = try start("http://localhost/%7Bhwid%7D") }
+        var template = try start("https://panel.example/sub/%7Bhwid%7D")
+        precondition(template.url.path == "/sub/TEST-ID")
+        try expectRejected { try template.follow("https://cdn.example/sub/TEST-ID") }
+        print("Subscription redirects — Swift OK")
     }
 }

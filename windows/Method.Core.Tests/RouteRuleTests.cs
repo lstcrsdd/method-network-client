@@ -190,6 +190,27 @@ public class RouteRuleTests
     }
 
     [Fact]
+    public void Неизвестное_направление_или_условие_не_включает_прямой_доступ()
+    {
+        var saved = """
+            [
+              {"value":"missing.example"},
+              {"value":"new-aim.example","aim":42},
+              {"value":"new-match.example","aim":1,"match":42}
+            ]
+            """;
+        var rules = JsonSerializer.Deserialize<RouteRule[]>(saved, MethodJson.Options)!;
+        var config = SingBoxConfigBuilder.Build(Profile(), new SingBoxConfigBuilder.Options
+        {
+            ClashSecret = "секрет",
+            Rules = rules,
+        });
+        var domains = Rules(config).Where(r => r.ContainsKey("domain_suffix")).ToArray();
+        Assert.Equal(3, domains.Length);
+        Assert.All(domains, r => Assert.Equal("proxy", r["outbound"]));
+    }
+
+    [Fact]
     public void Выключенное_правило_в_конфигурацию_не_попадает()
     {
         var rule = RouteRule.TryParse("example.com", RouteAim.Direct)! with { Enabled = false };

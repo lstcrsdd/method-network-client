@@ -46,6 +46,7 @@ public static class SystemJournal
         public const int EngineDied = 3;
         public const int TrafficBlocked = 4;
         public const int BlockStuck = 5;
+        public const int ProtectionFailed = 6;
         public const int HostFailed = 9;
     }
 

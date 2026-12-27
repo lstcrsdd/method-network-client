@@ -1,0 +1,8 @@
+[
+  {"tunnel":"web",  "direct":"lan", "keywords":["local.example"],   "expected":"L.web"},
+  {"tunnel":"safe", "direct":"lan", "keywords":["local.example"],   "expected":"L.safe"},
+  {"tunnel":"safe", "direct":"web", "keywords":["local.example"],   "expected":"L.safe"},
+  {"tunnel":"safe", "direct":"lan", "keywords":[],                  "expected":null},
+  {"tunnel":"web",  "direct":"lan", "keywords":["local.example",""],"expected":null},
+  {"tunnel":"safe", "direct":"lan", "keywords":[" \t"],             "expected":null}
+]

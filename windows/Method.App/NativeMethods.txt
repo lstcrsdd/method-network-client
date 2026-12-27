@@ -33,6 +33,8 @@ FWPM_CONDITION_IP_LOCAL_INTERFACE
 FWPM_CONDITION_IP_REMOTE_ADDRESS
 FWPM_CONDITION_IP_PROTOCOL
 FWPM_CONDITION_IP_REMOTE_PORT
+FWPM_CONDITION_FLAGS
+FWP_CONDITION_FLAG_IS_LOOPBACK
 
 // Идентификатор сетевого интерфейса: блокировку снимаем только с адаптера
 // туннеля, а найти его можно лишь по LUID, не по имени.

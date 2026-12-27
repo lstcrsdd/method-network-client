@@ -43,8 +43,10 @@ public static class TunnelHost
     /// ложное «помощник не запущен».
     /// </summary>
     private static volatile Process? _engine;
+    private static volatile Process? _protectedEngine;
 
-    private static string? _lastConfig;
+    private static EngineConfiguration? _lastConfig;
+    private static volatile bool _shuttingDown;
     private static bool _intentionalStop;
     private static bool _killSwitch;
     private static bool _blockLanDns;
@@ -71,7 +73,7 @@ public static class TunnelHost
     private static string WorkDir => AppPaths.ProgramDataDir;
     private static string EnginePath => AppPaths.EngineFile;
     private static string WintunPath => Path.Combine(WorkDir, "wintun.dll");
-    private static string ConfigPath => AppPaths.ConfigFile;
+    private static void ClearConfig() => Interlocked.Exchange(ref _lastConfig, null)?.Dispose();
 
     /// <param name="token">
     /// Отмена приходит от диспетчера служб: «остановить» и «машина выключается».
@@ -113,6 +115,8 @@ public static class TunnelHost
             var hardenProblem = SecureDirectory.Harden(WorkDir);
             if (hardenProblem is not null)
                 Log.Write($"ВНИМАНИЕ: права на рабочий каталог не урезаны — {hardenProblem}");
+            else if (SecureDirectory.RemoveLegacyConfig() is { } problem)
+                Log.Write($"Не удалось удалить прежнюю конфигурацию: {problem}");
 
             // Первым делом снимаем возможную блокировку, оставшуюся от падения или
             // перезагрузки, — до всего остального. Если делать это после извлечения
@@ -167,10 +171,8 @@ public static class TunnelHost
     /// движок, и только потом снимается блокировка. Снять блокировку раньше —
     /// значит на несколько секунд выпустить трафик мимо ещё живого туннеля.</para>
     ///
-    /// <para>Блокировка снимается в любом случае, даже если движок погасить не
-    /// удалось. Здесь мы уходим, и оставленная блокировка означает машину без
-    /// сети до тех пор, пока человек не догадается запустить
-    /// <c>--firewall-reset</c>.</para>
+    /// <para>Сеанс фильтрации привязан к процессу службы и закрывается
+    /// при его завершении вместе с фильтрами IPv6 и DNS.</para>
     /// </summary>
     public static async Task ShutdownAsync()
     {
@@ -178,8 +180,8 @@ public static class TunnelHost
 
         // Ставим до ворот: надзор проверяет этот флаг, а ждать ворота он может
         // дольше, чем у нас есть времени на остановку службы.
+        _shuttingDown = true;
         _intentionalStop = true;
-        _lastConfig = null;
 
         // Ворота ждём ограниченно. Диспетчер служб не ждёт вечно, и лучше
         // погасить движок поверх чужой затянувшейся операции, чем быть убитыми
@@ -197,25 +199,21 @@ public static class TunnelHost
         }
         finally
         {
+            ClearConfig();
+            ClearLeftoverProtection();
             if (gateTaken) Gate.Release();
         }
 
-        ClearLeftoverProtection();
         Log.Write("привилегированная часть остановлена");
     }
 
     private static void ClearLeftoverProtection()
     {
-        try { KillSwitch.Disable(); }
+        try
+        {
+            if (!KillSwitch.Disable(migrate: true)) Log.Write($"не удалось снять kill switch: {KillSwitch.LastError}");
+        }
         catch (Exception e) { Log.Write($"не удалось снять kill switch на старте: {e.Message}"); }
-
-        // Блокировка IPv6 переживает падение ровно так же и точно так же оставляет
-        // человека с наполовину отрезанной сетью.
-        try { KillSwitch.UnblockIpv6(); }
-        catch (Exception e) { Log.Write($"не удалось снять блокировку IPv6 на старте: {e.Message}"); }
-
-        try { KillSwitch.UnblockLanDns(); }
-        catch (Exception e) { Log.Write($"не удалось снять запрет DNS в локальной сети: {e.Message}"); }
     }
 
     // MARK: Канал
@@ -400,7 +398,7 @@ public static class TunnelHost
         "version" => new Ipc.Response { Ok = true, Version = HostVersion },
         // Без ворот: снимок состояния. Долгий запуск держит ворота, но опрос
         // обязан отвечать.
-        "status" => new Ipc.Response { Ok = true, Running = IsRunningSnapshot() },
+        "status" => new Ipc.Response { Ok = true, Running = !_shuttingDown && IsRunningSnapshot(_protectedEngine) },
         "start" => await StartAsync(request.Config, request.KillSwitch, request.BlockLanDns).ConfigureAwait(false),
         "stop" => await StopAsync().ConfigureAwait(false),
         "reconnect" => await ReconnectAsync().ConfigureAwait(false),
@@ -424,24 +422,18 @@ public static class TunnelHost
         await Gate.WaitAsync().ConfigureAwait(false);
         try
         {
+            if (_shuttingDown) return new Ipc.Response { Ok = false, Error = "служба останавливается" };
             _killSwitch = killSwitch;
             _blockLanDns = blockLanDns;
 
             _intentionalStop = true;
+            ClearConfig();
             await StopEngineAsync().ConfigureAwait(false);
             _intentionalStop = false;
 
             await TunLifecycle.PrepareForStartAsync(Log.Write).ConfigureAwait(false);
 
-            await File.WriteAllTextAsync(ConfigPath, config).ConfigureAwait(false);
-
-            // В конфигурации пароли и ключи. Читать её обычному пользователю
-            // незачем: интерфейс собирает её сам и передаёт по каналу.
-            var restrictProblem = SecureDirectory.RestrictFile(ConfigPath);
-            if (restrictProblem is not null)
-                Log.Write($"ВНИМАНИЕ: конфигурация доступна на чтение посторонним — {restrictProblem}");
-
-            _lastConfig = config;
+            _lastConfig = new EngineConfiguration(config);
 
             return await StartAndVerifyAsync(allowTunRetry: true).ConfigureAwait(false);
         }
@@ -451,6 +443,7 @@ public static class TunnelHost
         }
         finally
         {
+            if (_shuttingDown) ClearConfig();
             Gate.Release();
         }
     }
@@ -460,7 +453,7 @@ public static class TunnelHost
         await Gate.WaitAsync().ConfigureAwait(false);
         try
         {
-            if (string.IsNullOrEmpty(_lastConfig))
+            if (_shuttingDown || _lastConfig is null)
                 return new Ipc.Response { Ok = false, Error = "нет сохранённой конфигурации" };
 
             _intentionalStop = true;
@@ -497,7 +490,7 @@ public static class TunnelHost
                 await Task.Delay(2000).ConfigureAwait(false);
             }
 
-            if (!StartEngineProcess())
+            if (!await StartEngineProcessAsync().ConfigureAwait(false))
                 return await FailStartAsync("движок не запустился").ConfigureAwait(false);
 
             var conflict = false;
@@ -513,7 +506,7 @@ public static class TunnelHost
                 if (_engine is { HasExited: false }) continue;
 
                 var error = ReadEngineError();
-                var tunConflict = error.Contains("already exists", StringComparison.OrdinalIgnoreCase);
+                var tunConflict = error == HelperLog.AdapterConflict;
 
                 if (tunConflict && attempt == 0 && allowTunRetry)
                 {
@@ -533,13 +526,16 @@ public static class TunnelHost
             // что и выше. Ложный успех здесь означал бы «подключено» вообще без
             // процесса: kill switch включается, весь исходящий блокируется, а
             // туннеля нет — машина остаётся без сети.
-            if (_engine is { HasExited: false })
+            if (_shuttingDown) return new Ipc.Response { Ok = false, Error = "служба останавливается" };
+            if (_engine is { HasExited: false } process)
             {
                 BeginLogReaders();
+                if (!await RefreshGuardAsync(process).ConfigureAwait(false))
+                    return await FailStartAsync("Не удалось подтвердить защиту соединения.").ConfigureAwait(false);
                 _restartCount = 0;
                 _everConnected = true;
 
-                var protectionWarning = ApplyProtection();
+                var protectionWarning = KillSwitch.LegacyRecoveryRequired ? KillSwitch.LegacyWarning : null;
 
                 SystemJournal.Info(SystemJournal.Id.TunnelUp,
                     protectionWarning is null
@@ -568,15 +564,14 @@ public static class TunnelHost
     /// остаётся, надзор продолжает попытки, а человеку говорится прямо: трафик
     /// закрыт, вернуть прямой доступ — «Отключить».</para>
     ///
-    /// <para>Навсегда без сети машина всё равно не останется: блокировку снимут
-    /// отключение в интерфейсе, перезапуск привилегированной части (она видит
-    /// свою отметку и снимает) и аварийный <c>--firewall-reset</c>.</para>
+    /// <para>Явное отключение или завершение процесса службы закрывают
+    /// динамический сеанс WFP.</para>
     /// </summary>
     private static async Task<Ipc.Response> FailStartAsync(string error)
     {
         Log.Write($"неудачный запуск движка: {error}");
 
-        var protectionHolds = _everConnected && _killSwitch;
+        var protectionHolds = _everConnected && KillSwitch.Active;
 
         _intentionalStop = true;
         await StopEngineAsync().ConfigureAwait(false);
@@ -603,25 +598,21 @@ public static class TunnelHost
             };
         }
 
-        _lastConfig = null;
+        ClearConfig();
 
         try
         {
-            KillSwitch.Disable();
-            KillSwitch.UnblockIpv6();
-            KillSwitch.UnblockLanDns();
+            var restored = KillSwitch.Disable();
+            if (!restored) throw new InvalidOperationException(KillSwitch.LastError ?? "причина неизвестна");
             Log.Write("блокировка снята: туннель не поднимался, защищать нечего");
         }
         catch (Exception e)
         {
             // Молчать нельзя: если снять не удалось, машина осталась без сети, и это
             // единственный след, по которому можно будет понять причину.
-            Log.Write($"КРИТИЧНО: не удалось снять блокировку: {e.Message}. " +
-                      "Восстановление: Method.exe --firewall-reset от администратора");
-
-            SystemJournal.Error(SystemJournal.Id.BlockStuck,
-                $"Туннель не поднялся, а блокировку исходящего трафика снять не удалось: {e.Message}. " +
-                "Пока она стоит, машина без сети. Восстановление: Method.exe --firewall-reset от администратора.");
+            var message = $"Туннель не поднялся. Проверьте брандмауэр. {e.Message}";
+            Log.Write(message);
+            SystemJournal.Error(SystemJournal.Id.BlockStuck, message);
         }
 
         return new Ipc.Response { Ok = false, Error = error };
@@ -633,76 +624,35 @@ public static class TunnelHost
     /// </summary>
     private static bool _everConnected;
 
-    /// <summary>
-    /// Защита, которая ставится после успешного подъёма туннеля. Возвращает текст
-    /// предупреждения или пусто.
-    ///
-    /// <para>Результат обязателен к прочтению. Игнорировать его — худший из
-    /// возможных исходов: интерфейс рисует бейдж «kill switch активен», защиты нет
-    /// вообще, и узнать об этом неоткуда.</para>
-    /// </summary>
-    private static string? ApplyProtection()
-    {
-        var problems = new List<string>();
-
-        if (_killSwitch && !KillSwitch.Enable(EnginePath, TunLifecycle.InterfaceName))
-        {
-            var why = KillSwitch.LastError ?? "причина неизвестна";
-            Log.Write($"kill switch не включён: {why}");
-
-            // Приводим состояние к правде: тумблер включён, а защиты нет. Иначе
-            // остановка потом «снимала» бы несуществующую блокировку, а бейдж врал.
-            _killSwitch = false;
-            problems.Add($"Kill switch включить не удалось ({why}). " +
-                         "Туннель работает, но если движок упадёт, трафик пойдёт напрямую.");
-        }
-
-        if (!KillSwitch.BlockIpv6())
-        {
-            Log.Write($"IPv6 не заблокирован: {KillSwitch.LastError}");
-            problems.Add("Не удалось заблокировать IPv6. На сетях с IPv6 часть трафика может пойти мимо туннеля.");
-        }
-
-        if (_blockLanDns && !KillSwitch.BlockLanDns())
-        {
-            Log.Write($"запрет DNS в локальной сети не применён: {KillSwitch.LastError}");
-            _blockLanDns = false;
-            problems.Add("Запретить DNS в локальной сети не удалось — имена могут разрешаться мимо туннеля.");
-        }
-        else if (!_blockLanDns)
-        {
-            // Настройку могли выключить на живом туннеле: правила надо снять, иначе
-            // внутренние имена локальной сети останутся закрытыми до перезапуска.
-            KillSwitch.UnblockLanDns();
-        }
-
-        return problems.Count == 0 ? null : string.Join(" ", problems);
-    }
-
     private static async Task<Ipc.Response> StopAsync()
     {
         await Gate.WaitAsync().ConfigureAwait(false);
         try
         {
             _intentionalStop = true;
+            ClearConfig();
             await StopEngineAsync().ConfigureAwait(false);
-            _lastConfig = null;
             _killSwitch = false;
             _everConnected = false;
             _blockLanDns = false;
+
+            // Служба принимает команды параллельно. Пока правила не сняты,
+            // следующий запуск не должен успеть установить защиту новой сессии.
+            return FinishStop();
         }
         finally
         {
             Gate.Release();
         }
+    }
 
+    private static Ipc.Response FinishStop()
+    {
         // Явная остановка — снимаем блокировки и возвращаем прямой интернет.
         // Результат обязателен к прочтению: человек нажал «отключить», увидел
         // «трафик идёт напрямую», а исходящий остался заблокированным — интернета
         // нет, и причина не названа нигде.
         var killSwitchOff = KillSwitch.Disable();
-        KillSwitch.UnblockIpv6();
-        KillSwitch.UnblockLanDns();
 
         if (killSwitchOff)
         {
@@ -713,43 +663,31 @@ public static class TunnelHost
         var why = KillSwitch.LastError ?? "причина неизвестна";
         Log.Write($"kill switch не снят при остановке: {why}");
 
-        SystemJournal.Error(SystemJournal.Id.BlockStuck,
-            $"Туннель остановлен, но блокировку исходящего трафика снять не удалось: {why}. " +
-            "Пока она стоит, машина без сети. Восстановление: Method.exe --firewall-reset от администратора.");
+        var warning = $"Туннель остановлен. Проверьте брандмауэр. {why}";
+        SystemJournal.Error(SystemJournal.Id.BlockStuck, warning);
 
         return new Ipc.Response
         {
             Ok = true,
             Running = false,
-            Warning = "Туннель остановлен, но снять блокировку исходящего трафика не удалось " +
-                      $"({why}). Интернета может не быть. Восстановление: запустите " +
-                      "«Method.exe --firewall-reset» от администратора.",
+            Warning = warning,
         };
     }
 
     // MARK: Процесс движка
 
-    private static bool StartEngineProcess()
+    private static async Task<bool> StartEngineProcessAsync()
     {
+        var config = _lastConfig;
+        if (_shuttingDown || config is null) return false;
         try
         {
-            var process = new Process
-            {
-                StartInfo = new ProcessStartInfo(EnginePath, ["run", "-c", ConfigPath])
-                {
-                    WorkingDirectory = WorkDir,
-                    UseShellExecute = false,
-                    CreateNoWindow = true,
-                    RedirectStandardError = true,
-                    RedirectStandardOutput = true,
-                },
-                EnableRaisingEvents = true,
-            };
+            var info = EngineConfiguration.StartInfo(EnginePath);
+            info.WorkingDirectory = WorkDir;
+            var process = new Process { StartInfo = info };
 
             process.Exited += OnEngineExited;
-            // Собственные записи движка — соединения, DNS, ошибки адаптера и
-            // маршрутов — уходят в наш журнал. Без них при «подключено, а трафика
-            // нет» причина не видна: процесс жив, но что-то не пересылает.
+            // Читаем оба потока. В журнал идут только категории ошибок.
             process.OutputDataReceived += OnEngineOutput;
             process.ErrorDataReceived += OnEngineOutput;
 
@@ -769,6 +707,10 @@ public static class TunnelHost
             // иначе потеря страховки прошла бы незаметно.
             ProcessJobGuard.TryAssign(process, Log.Write);
 
+            // Запуску, повторному подключению и надзору передаём один буфер.
+            // До успешной записи отказ обрабатывает вызывающий, без второго перезапуска.
+            await config.SendAsync(process).ConfigureAwait(false);
+            process.EnableRaisingEvents = true;
             Log.Write($"движок запущен (pid {process.Id})");
             return true;
         }
@@ -777,6 +719,7 @@ public static class TunnelHost
             // Запуск бросает, если файла нет или его держит антивирус. Не даём этому
             // уронить нас — вызывающий обработает отказ.
             Log.Write($"движок не запустился: {e.Message}");
+            try { _engine?.Kill(entireProcessTree: true); } catch { /* уже завершился */ }
             try { _engine?.Dispose(); } catch { /* уже освобождён */ }
             _engine = null;
             return false;
@@ -824,7 +767,7 @@ public static class TunnelHost
 
             Log.Write($"движок завершился (код {code}, проработал {lived.TotalSeconds:N0} с)");
 
-            var shouldRestart = !_intentionalStop && !string.IsNullOrEmpty(_lastConfig);
+            var shouldRestart = !_shuttingDown && !_intentionalStop && _lastConfig is not null;
 
             // В системный журнал — только неожиданная смерть. Штатная остановка
             // туда уже записана как «туннель остановлен», и дублировать её значит
@@ -836,6 +779,7 @@ public static class TunnelHost
 
             try { process?.Dispose(); } catch { /* уже освобождён */ }
             if (ReferenceEquals(_engine, process)) _engine = null;
+            if (ReferenceEquals(_protectedEngine, process)) _protectedEngine = null;
 
             if (shouldRestart) _ = Task.Run(SuperviseRestartAsync);
         }
@@ -873,14 +817,27 @@ public static class TunnelHost
             await Gate.WaitAsync().ConfigureAwait(false);
             try
             {
-                if (_intentionalStop || string.IsNullOrEmpty(_lastConfig)) return;
+                if (_shuttingDown || _intentionalStop || _lastConfig is null) return;
                 if (_engine is { HasExited: false }) return;
 
                 Log.Write($"перезапуск движка (попытка {attempt}, пауза {delayMs} мс)…");
                 await TunLifecycle.PrepareForStartAsync(Log.Write).ConfigureAwait(false);
 
-                if (StartEngineProcess()) BeginLogReaders();
-                else needRetry = true;
+                if (!await StartEngineProcessAsync().ConfigureAwait(false)) needRetry = true;
+                else
+                {
+                    BeginLogReaders();
+                    // При создании нового Wintun мог измениться LUID. Старый
+                    // фильтр держим до полной готовности следующего.
+                    if (_engine is { } restarted && !await RefreshGuardAsync(restarted).ConfigureAwait(false)
+                        && ReferenceEquals(_engine, restarted))
+                    {
+                        _intentionalStop = true;
+                        await StopEngineAsync().ConfigureAwait(false);
+                        _intentionalStop = false;
+                        needRetry = true;
+                    }
+                }
             }
             finally
             {
@@ -901,10 +858,32 @@ public static class TunnelHost
         }
     }
 
+    /// <summary>Дождаться нового Wintun и обновить фильтр только для этого запуска.</summary>
+    private static async Task<bool> RefreshGuardAsync(Process process)
+    {
+        for (var attempt = 0; attempt < 20; attempt++)
+        {
+            if (attempt > 0) await Task.Delay(400).ConfigureAwait(false);
+            if (_shuttingDown || _intentionalStop || !IsRunningSnapshot(process)) return false;
+            if (KillSwitch.Enable(EnginePath, _killSwitch, _blockLanDns))
+            {
+                if (_shuttingDown || !IsRunningSnapshot(process)) return false;
+                _protectedEngine = process;
+                return true;
+            }
+        }
+
+        var warning = $"Не удалось подтвердить защиту соединения: {KillSwitch.LastError}";
+        Log.Write(warning);
+        SystemJournal.Warn(SystemJournal.Id.ProtectionFailed, warning);
+        return false;
+    }
+
     /// <summary>Остановить движок. Вызывается под воротами.</summary>
     private static async Task StopEngineAsync()
     {
         var process = _engine;
+        _protectedEngine = null;
         _engine = null;
 
         if (process is not null)
@@ -932,10 +911,9 @@ public static class TunnelHost
     }
 
     /// <summary>Снимок состояния без ожидания ворот — одно чтение volatile-ссылки.</summary>
-    private static bool IsRunningSnapshot()
+    private static bool IsRunningSnapshot(Process? process)
     {
-        var process = _engine;
-        if (process is null) return false;
+        if (process is null || !ReferenceEquals(process, _engine)) return false;
 
         try { return !process.HasExited; }
         catch { return false; }
@@ -975,22 +953,6 @@ public static class TunnelHost
             }
         }
 
-        return said.Count == 0 ? "причина неизвестна" : Shorten(string.Join(" ", said));
-    }
-
-    /// <summary>
-    /// Оставить от вывода движка суть. Он многословен, а в сообщение об ошибке
-    /// идёт последняя строка — падение всегда объясняется в ней, и она же короче
-    /// всего остального.
-    /// </summary>
-    private static string Shorten(string text)
-    {
-        var last = text
-            .Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
-            .LastOrDefault(line => line.Length > 0);
-
-        if (string.IsNullOrEmpty(last)) return "причина неизвестна";
-
-        return last.Length <= 300 ? last : last[..300] + "…";
+        return said.Count == 0 ? "причина неизвестна" : HelperLog.EngineDiagnostic(string.Join(" ", said));
     }
 }

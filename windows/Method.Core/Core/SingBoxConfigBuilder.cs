@@ -422,16 +422,16 @@ public static class SingBoxConfigBuilder
     {
         var outbound = rule.Aim switch
         {
-            RouteAim.Tunnel => ProxyTag,
+            // Обход туннеля разрешает лишь явное, понятное клиенту правило.
+            // В файле более новой версии могут быть незнакомые значения enum.
+            RouteAim.Direct when Enum.IsDefined(rule.Match) => DirectTag,
 
             // Узел полосы — только если он и правда поднят. Ссылка на удалённый
             // узел не должна тихо выкидывать трафик мимо туннеля: правило
             // писали, чтобы он шёл через VPN, и при пропаже узла оно работает
             // как обычное «через туннель».
             RouteAim.Node when rule.Node is { } id && lanes.Contains(id) => LaneTag(id),
-            RouteAim.Node => ProxyTag,
-
-            _ => DirectTag,
+            _ => ProxyTag,
         };
 
         // В sing-box 1.13 точное сравнение process_name и process_path учитывает

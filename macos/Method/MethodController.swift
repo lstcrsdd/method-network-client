@@ -46,7 +46,24 @@ final class MethodController: ObservableObject {
         didSet { UserDefaults.standard.set(selectedID?.uuidString, forKey: Self.selectionKey) }
     }
 
-    @Published private(set) var state: ConnState = .disconnected
+    private let transitions = TunnelTransitions()
+    @Published private(set) var needsExplicitStop = false
+    @Published private(set) var isStopping = false
+    private var pendingStop: Task<Bool, Never>?
+    @Published private(set) var state: ConnState = .disconnected {
+        didSet { if state == .connected { transitions.didConnect() } }
+    }
+
+    var canToggleConnection: Bool {
+        !isStopping && (selected != nil || needsExplicitStop || isConnected || state == .connecting)
+    }
+
+    var connectionAction: String {
+        if isStopping { return "Отключение…" }
+        if needsExplicitStop { return "Снять защиту" }
+        if state == .connecting { return "Отменить" }
+        return isConnected ? "Отключить" : "Подключить"
+    }
     @Published private(set) var isFailingOver = false
     /// Управляющий контур: меняет привязку полос на живом ядре, не трогая
     /// туннель. Отдельный объект, а не метод контроллера, потому что у него
@@ -213,9 +230,24 @@ final class MethodController: ObservableObject {
     /// этом показывал «Не подключено», то есть врал, и отключиться было нечем.
     /// Спрашиваем демон и показываем то, что есть на самом деле.
     private func reconcileWithDaemon() async {
-        guard daemonReady, state == .disconnected else { return }
-        guard let running = await isTunnelRunningAwait(), running else { return }
-        guard state == .disconnected else { return }
+        guard daemonReady, state == .disconnected, !isStopping else { return }
+        let epoch = connectionEpoch
+        let status = await daemon.helperStatus()
+        let running = await isTunnelRunningAwait()
+        guard epoch == connectionEpoch, state == .disconnected, !isStopping else { return }
+        if status?.protected == true {
+            transitions.didApplyProtection(true)
+            guard running == true else {
+                needsExplicitStop = true
+                state = .error("Соединение не подтверждено. Защита сети осталась включена.")
+                return
+            }
+        } else if killSwitchEnabled && (running == true || status?.supportsProtectedPause == false) {
+            needsExplicitStop = true
+            state = .error("Защита сети не подтверждена. Отключите туннель и перезапустите демон в настройках.")
+            return
+        }
+        guard running == true else { return }
         state = .connected
         // Время сессии считается от этого момента: когда туннель поднялся на
         // самом деле, знает только демон, а такого вопроса в протоколе нет.
@@ -413,6 +445,8 @@ final class MethodController: ObservableObject {
     // MARK: - Подключение
 
     func toggleConnection() {
+        guard !isStopping else { return }
+        if needsExplicitStop { disconnect(); return }
         switch state {
         case .connected, .connecting: disconnect()
         default: connect()
@@ -422,12 +456,16 @@ final class MethodController: ObservableObject {
     func connect() { connect(userInitiated: true) }
 
     private func connect(userInitiated: Bool) {
+        guard !isStopping, !needsExplicitStop else { return }
+        isFailingOver = false
         guard daemonReady else {
+            needsExplicitStop = transitions.hasProtection
             state = .error("Установите Method в /Applications и активируйте демон (Настройки → Демон).")
             daemon.refresh()
             return
         }
         guard !storedProfiles.isEmpty else {
+            needsExplicitStop = transitions.hasProtection
             state = .error("Добавьте конфигурацию или подписку.")
             return
         }
@@ -447,12 +485,15 @@ final class MethodController: ObservableObject {
         policyPendingRestart = false
         let sessionPolicy = policy
         connectTask = Task { [weak self] in
-            guard let self else { return }
+            guard let self, epoch == self.connectionEpoch, !Task.isCancelled else { return }
             // Обновление приложения ломает регистрацию демона: подпись ad-hoc
             // меняется при каждой пересборке, и launchd перестаёт его
             // запускать. Чиним молча — человек не должен знать слово cdhash,
             // чтобы пользоваться VPN.
-            if await self.daemon.repairIfStale() {
+            // Перерегистрация перезапускает helper и его аварийную очистку PF.
+            let repaired = self.transitions.hasProtection ? false : await self.daemon.repairIfStale()
+            guard epoch == self.connectionEpoch, !Task.isCancelled else { return }
+            if repaired {
                 self.connectAttemptStatus = "Регистрация демона обновлена, продолжаем…"
             }
             // Демон может быть не просто «не отвечает», а ЗАПРЕЩЁН системой:
@@ -465,70 +506,91 @@ final class MethodController: ObservableObject {
             if !daemonReady {
                 let why = self.daemon.diagnoseAuthorization()
                 self.connectAttemptStatus = nil
+                self.needsExplicitStop = self.transitions.hasProtection
                 self.state = .error(why)
                 return
             }
             // Режим полос требует не меньше двух НЕЗАВИСИМЫХ способов пройти.
             // На одной оси он бессмысленен: переключаться там не на что, а
             // лишний контур — лишний источник дребезга.
-            if await self.laneModeAvailable() {
+            if self.laneModeAvailable() {
                 await self.connectWithLanes(epoch: epoch, policy: sessionPolicy)
             } else {
                 await self.connectWithFallback(epoch: epoch, policy: sessionPolicy)
             }
+            guard epoch == self.connectionEpoch, !Task.isCancelled, !self.needsExplicitStop else { return }
+            if case .error(let reason) = self.state {
+                await self.giveUp(reason: reason, epoch: epoch)
+            }
         }
     }
 
-    /// Переподключиться, чтобы новые правила попали в конфиг ядра.
-    ///
-    /// Отдельно от `connect()`, потому что это действие человека с понятным
-    /// намерением: «примени то, что я написал». Разрыв здесь ожидаемый и
-    /// объявленный, в отличие от переподключения по аварии.
     func reconnectForPolicy() {
         guard state != .disconnected else { policyPendingRestart = false; return }
-        disconnect()
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) { [weak self] in
-            self?.connect()
-        }
+        restartSession(userInitiated: true)
     }
 
-    func disconnect() {
-        let epoch = beginNewEpoch()
+    private func stopMonitoring() {
         connectAttemptStatus = nil
         isFailingOver = false
         adoptedWithoutPlan = false
         orchestrator.stop()
-        Task { _ = await daemon.setKillSwitch(enabled: false, interface: "", allowedHosts: []) }
         reconnectManager.stop()
         connectivityMonitor.stop()
         stopCoreWatchdog()
         stopSessionTimer()
         stopTrafficPolling()
         exitIP = nil
-        // Показываем намерение сразу: раньше состояние менялось только в
-        // ответе демона, и если демон не отвечал (не установлен, отвергает
-        // клиента, завис), кнопка навсегда оставалась в положении
-        // «Отключить» — отключиться было нечем.
-        state = .disconnected
-        Task { [weak self] in
-            guard let self else { return }
-            let stopped = await self.stopTunnelAwait()
-            guard epoch == self.connectionEpoch else { return }
-            if !stopped {
-                // Молчать здесь нельзя: туннель может быть ещё жив, и «не
-                // подключено» на экране было бы неправдой.
-                self.state = .error(
-                    "Демон не подтвердил остановку туннеля — соединение может быть ещё активно. "
-                    + "Настройки → Демон → «Перезапустить»."
-                )
-            }
+    }
+
+    /// После снятия utun заново определим физический интерфейс и адреса
+    /// узлов. Между попытками не отпускаем PF.
+    private func restartSession(userInitiated: Bool) {
+        guard !needsExplicitStop, !isStopping else { return }
+        let epoch = beginNewEpoch()
+        stopMonitoring()
+        state = .connecting
+        connectTask = Task { [weak self] in
+            guard let self, epoch == self.connectionEpoch, !Task.isCancelled else { return }
+            guard await self.pauseForRetry(epoch: epoch) else { return }
+            self.connect(userInitiated: userInitiated)
         }
+    }
+
+    @discardableResult
+    func disconnect() -> Task<Bool, Never> {
+        if let pendingStop { return pendingStop }
+        let epoch = beginNewEpoch()
+        stopMonitoring()
+        isStopping = true
+        state = .disconnected
+        let stop = Task { [weak self] in
+            guard let self else { return false }
+            let stopped = await self.stopTunnelAwait(.disconnect)
+            guard epoch == self.connectionEpoch else { return stopped }
+            self.pendingStop = nil
+            self.isStopping = false
+            self.needsExplicitStop = !stopped
+            if !stopped {
+                self.state = .error("Остановка туннеля и снятие защиты не подтверждены. Повторите отключение или перезапустите демон в настройках.")
+            }
+            return stopped
+        }
+        pendingStop = stop
+        return stop
+    }
+
+    func stopBeforeQuit() async -> Bool {
+        if let pendingStop { return await pendingStop.value }
+        guard state != .disconnected || needsExplicitStop || transitions.hasProtection else { return true }
+        return await disconnect().value
     }
 
     /// Новое поколение подключения: отменяет всё, что было начато раньше.
     @discardableResult
     private func beginNewEpoch() -> Int {
         connectionEpoch &+= 1
+        reconnectInFlight = false
         connectTask?.cancel(); connectTask = nil
         recoveryTask?.cancel(); recoveryTask = nil
         return connectionEpoch
@@ -612,9 +674,17 @@ final class MethodController: ObservableObject {
     /// правил остаётся окно, в котором трафик уходит открытым. Список адресов
     /// узлов передаётся целиком — движок вправе переключиться на любой из них.
     private func applyKillSwitch(hosts: [String]) async -> String? {
-        guard killSwitchEnabled else {
-            _ = await daemon.setKillSwitch(enabled: false, interface: "", allowedHosts: [])
-            return nil
+        let epoch = connectionEpoch
+        return await transitions.perform {
+            guard epoch == connectionEpoch, !Task.isCancelled else { return "Подключение отменено" }
+            return await updateProtection(hosts: hosts)
+        }
+    }
+
+    private func updateProtection(hosts: [String]) async -> String? {
+        guard killSwitchEnabled || transitions.hasProtection else {
+            let result = await daemon.setKillSwitch(enabled: false, interface: "", allowedHosts: [])
+            return result.ok ? nil : (result.error ?? "Не удалось снять защиту сети")
         }
         // Пакетный фильтр принимает ТОЛЬКО литералы адресов. Доменное имя,
         // отданное ему как есть, правило не создаёт — а у Trojan адрес именно
@@ -634,13 +704,15 @@ final class MethodController: ObservableObject {
         guard !literals.isEmpty else {
             return "Не удалось определить адреса узлов для защиты от утечек"
         }
-        let iface = literals.compactMap { NetworkRouteInspector.route(to: $0)?.interface }
-            .first { !$0.hasPrefix("utun") }
+        let iface = ([Self.bootstrapResolver] + literals.sorted()).lazy
+            .compactMap { NetworkRouteInspector.route(to: $0) }
+            .first { !$0.usesTunnel && !$0.interface.hasPrefix("lo") }?.interface
         guard let iface, !iface.isEmpty else {
             return "Не удалось определить сетевой интерфейс для защиты от утечек"
         }
         let r = await daemon.setKillSwitch(enabled: true, interface: iface,
                                            allowedHosts: literals.sorted())
+        if r.ok { transitions.didApplyProtection(true) }
         return r.ok ? nil : (r.error ?? "Не удалось включить защиту от утечек")
     }
 
@@ -679,7 +751,7 @@ final class MethodController: ObservableObject {
     }
 
     /// Хватает ли материала для режима полос.
-    private func laneModeAvailable() async -> Bool {
+    private func laneModeAvailable() -> Bool {
         let usable = storedProfiles.map(\.profile).filter(SubscriptionRefresh.isUsable)
         let axes = Set(usable.map(LaneConfigBuilder.EvasionAxisKey.of))
         return usable.count >= 2 && axes.count >= 2
@@ -718,13 +790,17 @@ final class MethodController: ObservableObject {
             return
         }
 
-        if let ksError = await applyKillSwitch(hosts: plan.hosts) {
+        let ksError = await applyKillSwitch(hosts: plan.hosts)
+        // Пока демон применял правила, пользователь мог отключиться. После
+        // отправки startTunnel проверять поколение уже поздно.
+        guard epoch == connectionEpoch, !Task.isCancelled else { return }
+        if let ksError {
             state = .error(ksError)
             return
         }
         let started = await startTunnelAwait(config: text)
         if epoch != connectionEpoch { return }
-        if Task.isCancelled { await stopTunnelAwait(); return }
+        if Task.isCancelled { return }
         guard started.ok else {
             // Режим полос не поднялся. Откатываемся на перебор кандидатов:
             // он умеет обходить нерабочие серверы по одному, и лучше рабочий
@@ -735,9 +811,9 @@ final class MethodController: ObservableObject {
 
         let healthy = await quickConnectivityProbe()
         if epoch != connectionEpoch { return }
-        if Task.isCancelled { await stopTunnelAwait(); return }
+        if Task.isCancelled { return }
         guard healthy else {
-            await stopTunnelAwait()
+            guard await pauseForRetry(epoch: epoch) else { return }
             await connectWithFallback(epoch: epoch, policy: policy)
             return
         }
@@ -760,6 +836,7 @@ final class MethodController: ObservableObject {
     }
 
     private func connectWithFallback(epoch: Int, policy: LanePolicy) async {
+        guard epoch == connectionEpoch, !Task.isCancelled else { return }
         let candidates = candidateOrder()
         guard !candidates.isEmpty else {
             state = .error("Нет серверов для подключения")
@@ -788,7 +865,9 @@ final class MethodController: ObservableObject {
                 continue
             }
 
-            if let ksError = await applyKillSwitch(hosts: [profile.host]) {
+            let ksError = await applyKillSwitch(hosts: [profile.host])
+            guard epoch == connectionEpoch, !Task.isCancelled else { return }
+            if let ksError {
                 daemonFailure = ksError
                 break
             }
@@ -798,7 +877,7 @@ final class MethodController: ObservableObject {
             // поднимет свой туннель) или disconnect (он сам его остановит), и
             // наш запоздалый stop убил бы чужой, только что поднятый туннель.
             if epoch != connectionEpoch { return }
-            if Task.isCancelled { await stopTunnelAwait(); return }
+            if Task.isCancelled { return }
             guard started.ok else {
                 if let err = started.err, !err.isEmpty { daemonFailure = err }
                 // Демон молчит — дальше перебирать нечего, причина не в сервере.
@@ -812,7 +891,7 @@ final class MethodController: ObservableObject {
             // поднимет свой туннель) или disconnect (он сам его остановит), и
             // наш запоздалый stop убил бы чужой, только что поднятый туннель.
             if epoch != connectionEpoch { return }
-            if Task.isCancelled { await stopTunnelAwait(); return }
+            if Task.isCancelled { return }
 
             if healthy {
                 selectedID = profile.id
@@ -827,7 +906,7 @@ final class MethodController: ObservableObject {
                 if autoReconnect { reconnectManager.start() }
                 return
             }
-            await stopTunnelAwait()
+            guard await pauseForRetry(epoch: epoch) else { return }
         }
 
         if Task.isCancelled || epoch != connectionEpoch { return }
@@ -878,6 +957,14 @@ final class MethodController: ObservableObject {
     /// кандидатов бессмысленно: каждый упрётся в то же самое и потратит на это
     /// свои тридцать секунд.
     private func startTunnelAwait(config: String) async -> (ok: Bool, err: String?, daemonUnavailable: Bool) {
+        let epoch = connectionEpoch
+        return await transitions.perform {
+            guard epoch == connectionEpoch, !Task.isCancelled else { return (false, nil, true) }
+            return await sendStart(config: config)
+        }
+    }
+
+    private func sendStart(config: String) async -> (ok: Bool, err: String?, daemonUnavailable: Bool) {
         await withCheckedContinuation { cont in
             let once = OnceFlag()
             daemon.withServiceAsync(timeout: Self.daemonTimeout, onUnavailable: { [weak self] in
@@ -900,22 +987,47 @@ final class MethodController: ObservableObject {
     }
 
     /// `true` — демон подтвердил остановку.
-    @discardableResult
-    private func stopTunnelAwait() async -> Bool {
-        await withCheckedContinuation { (cont: CheckedContinuation<Bool, Never>) in
-            let once = OnceFlag()
-            daemon.withServiceAsync(timeout: Self.daemonTimeout, onUnavailable: {
-                if once.fire() { cont.resume(returning: false) }
-            }) { service, done in
-                service.stopTunnel { ok, _ in
-                    done()
-                    if once.fire() { cont.resume(returning: ok) }
+    private func pauseForRetry(epoch: Int) async -> Bool {
+        let ok = await stopTunnelAwait(.retry)
+        guard epoch == connectionEpoch, !Task.isCancelled else { return false }
+        if !ok {
+            stopMonitoring()
+            needsExplicitStop = true
+            state = .error("Не удалось подтвердить остановку ядра. Отключите туннель и перезапустите демон.")
+        }
+        return ok
+    }
+
+    private func stopTunnelAwait(_ reason: TunnelTransitions.Reason) async -> Bool {
+        let epoch = connectionEpoch
+        return await transitions.perform {
+            guard epoch == connectionEpoch, !Task.isCancelled else { return false }
+            let action = transitions.action(reason)
+            let stopped = await withCheckedContinuation { (cont: CheckedContinuation<Bool, Never>) in
+                let once = OnceFlag()
+                daemon.withServiceAsync(timeout: Self.daemonTimeout, onUnavailable: {
+                    if once.fire() { cont.resume(returning: false) }
+                }) { service, done in
+                    action.send(to: service) { ok, _ in
+                        done()
+                        if once.fire() { cont.resume(returning: ok) }
+                    }
                 }
             }
+            if stopped && action == .release { transitions.didStop() }
+            return stopped
         }
     }
 
     private func reconnectTunnelAwait() async -> Bool {
+        let epoch = connectionEpoch
+        return await transitions.perform {
+            guard epoch == connectionEpoch, !Task.isCancelled else { return false }
+            return await sendReconnect()
+        }
+    }
+
+    private func sendReconnect() async -> Bool {
         await withCheckedContinuation { (cont: CheckedContinuation<Bool, Never>) in
             let once = OnceFlag()
             daemon.withServiceAsync(timeout: Self.daemonTimeout, onUnavailable: {
@@ -957,28 +1069,27 @@ final class MethodController: ObservableObject {
 
     func selectProfile(_ id: UUID) {
         selectedID = id
-        guard isConnected else { return }
-        disconnect()
-        // Пауза нужна, чтобы демон успел снять utun; поколение проверяем,
-        // потому что за эти полсекунды человек мог передумать и нажать что
-        // угодно ещё.
-        let epoch = connectionEpoch
-        Task { [weak self] in
-            try? await Task.sleep(nanoseconds: 500_000_000)
-            guard let self, epoch == self.connectionEpoch else { return }
-            self.connect()
-        }
+        if isConnected { restartSession(userInitiated: true) }
     }
 
     private func handleAutoReconnect() {
         guard autoReconnect, state == .connected, recoveryTask == nil, !reconnectInFlight else { return }
+        if transitions.hasProtection {
+            restartSession(userInitiated: false)
+            return
+        }
         reconnectInFlight = true
         let epoch = connectionEpoch
         Task { [weak self] in
-            guard let self else { return }
+            guard let self, epoch == self.connectionEpoch else { return }
+            guard self.state == .connected, self.recoveryTask == nil else {
+                self.reconnectInFlight = false
+                return
+            }
             let ok = await self.reconnectTunnelAwait()
+            guard epoch == self.connectionEpoch else { return }
             self.reconnectInFlight = false
-            guard epoch == self.connectionEpoch, self.state == .connected else { return }
+            guard self.state == .connected else { return }
             // Раньше результат не проверялся вовсе: после пробуждения ноутбука
             // ядро могло не подняться, а на экране продолжало гореть «Защищено».
             if !ok { self.beginRecovery(reason: "Туннель не восстановился после пробуждения") }
@@ -1055,28 +1166,24 @@ final class MethodController: ObservableObject {
             return
         }
         failoverCooldown[current.id] = Date().addingTimeInterval(Self.failoverCooldownSeconds)
-        isFailingOver = true
         selectedID = next.id
         coreRestartsForCurrentServer = 0
-        await stopTunnelAwait()
-        guard !Task.isCancelled, epoch == connectionEpoch else { isFailingOver = false; return }
-        isFailingOver = false
-        connect(userInitiated: false)
+        restartSession(userInitiated: false)
+        isFailingOver = true
     }
 
-    /// Отключение с честной причиной на экране.
     private func giveUp(reason: String, epoch: Int) async {
-        connectAttemptStatus = nil
-        isFailingOver = false
-        reconnectManager.stop()
-        connectivityMonitor.stop()
-        stopCoreWatchdog()
-        stopSessionTimer()
-        stopTrafficPolling()
-        exitIP = nil
-        await stopTunnelAwait()
-        guard epoch == connectionEpoch else { return }
-        state = .error(reason)
+        stopMonitoring()
+        let stopped = await stopTunnelAwait(.exhausted)
+        guard epoch == connectionEpoch, !Task.isCancelled else { return }
+        needsExplicitStop = !stopped || transitions.hasProtection
+        if !stopped {
+            state = .error("Состояние туннеля не подтверждено. Повторите отключение или перезапустите демон.")
+        } else if transitions.hasProtection {
+            state = .error("Связь потеряна. Защита сети осталась включена. Чтобы разрешить прямой трафик, нажмите «Снять защиту».")
+        } else {
+            state = .error(reason)
+        }
     }
 
     /// Лимит попыток за окно времени. Без него перезапуски крутились бы вечно:

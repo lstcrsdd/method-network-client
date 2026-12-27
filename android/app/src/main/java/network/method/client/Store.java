@@ -40,6 +40,9 @@ final class Store {
     // Несколько экранов и VpnService открывают один файл. Перенос старых
     // записей не должен отменять очистку или более свежее обновление.
     private static final Object STORE_LOCK = new Object();
+    // Все экраны работают в одном процессе. Меняем счётчики только под STORE_LOCK.
+    private static volatile long revision;
+    private static long lastRemoval;
     private final SharedPreferences prefs;
 
     Store(Context context) {
@@ -158,39 +161,46 @@ final class Store {
      */
     JSONArray sources() {
         try {
-            String raw = prefs.getString(KEY_SOURCES, "");
-            if (!raw.isEmpty()) return new JSONArray(Secrets.open(raw));
-        } catch (Throwable t) {
-            Log.e(TAG, "источники не читаются: " + t);
+            return readSources();
+        } catch (Exception e) {
+            Log.e(TAG, "источники не читаются");
+            return new JSONArray();
+        }
+    }
+
+    // Сбой расшифровки не означает, что каталог пуст или нуждается в миграции.
+    // При любой ошибке чтения прерываем запись, сохраняя исходные данные.
+    private JSONArray readSources() throws Exception {
+        String raw = prefs.getString(KEY_SOURCES, null);
+        if (raw != null) {
+            JSONArray src = new JSONArray(Secrets.open(raw));
+            if (!Secrets.isSealed(raw)) migrate(KEY_SOURCES, raw);
+            return src;
         }
         // Переезд со старого плоского списка: всё, что было, становится
         // ручным источником. Терять узлы человека при обновлении клиента
         // недопустимо.
         JSONArray out = new JSONArray();
-        try {
-            JSONArray flat = new JSONArray(profilesJson());
-            if (flat.length() > 0) {
-                // Чей это список, мы точно не знаем — источников до сих пор не
-                // было. Но если подписка сохранена, узлы почти наверняка
-                // пришли ИЗ НЕЁ, и приписать их подписке важно: иначе первое
-                // же обновление добавит те же узлы второй группой, и человек
-                // получит каталог вдвое больше настоящего.
-                List<String> subs = subscriptions();
-                boolean fromSub = !subs.isEmpty();
-                String id = fromSub ? subs.get(0) : "manual";
-                out.put(new JSONObject()
-                        .put("id", id)
-                        .put("title", fromSub ? titleOf(id) : "Свои ссылки")
-                        .put("url", fromSub ? id : "")
-                        .put("updatedAt", 0)
-                        .put("profiles", flat));
-            }
-        } catch (Throwable ignored) {
+        String old = prefs.getString(KEY_PROFILES, "[]");
+        JSONArray flat = new JSONArray(Secrets.open(old));
+        if (flat.length() > 0) {
+            if (!Secrets.isSealed(old)) migrate(KEY_PROFILES, old);
+            // Если подписка сохранена, первое обновление должно заменить
+            // её старые узлы, иначе в списке появятся дубликаты.
+            List<String> subs = readSubscriptions();
+            boolean fromSub = !subs.isEmpty();
+            String id = fromSub ? subs.get(0) : "manual";
+            out.put(new JSONObject()
+                    .put("id", id)
+                    .put("title", fromSub ? titleOf(id) : "Свои ссылки")
+                    .put("url", fromSub ? id : "")
+                    .put("updatedAt", 0)
+                    .put("profiles", flat));
         }
         return out;
     }
 
-    private boolean writeSources(JSONArray sources) {
+    private boolean writeSources(JSONArray sources, long expected, boolean removing) {
         // Плоский список остаётся как есть: его читает сборщик конфига, и
         // держать два представления в согласии дешевле, чем переучивать всё
         // разом.
@@ -210,7 +220,12 @@ final class Store {
             SharedPreferences.Editor edit = prefs.edit().putString(KEY_SOURCES, Secrets.seal(sources.toString()))
                     .putString(KEY_PROFILES, Secrets.seal(all.toString()))
                     .putString(KEY_SUBSCRIPTIONS, Secrets.seal(urls.toString()));
-            synchronized (STORE_LOCK) { edit.apply(); }
+            synchronized (STORE_LOCK) {
+                if (revision != expected) return false;
+                edit.apply();
+                revision++;
+                if (removing) lastRemoval = revision;
+            }
             return true;
         } catch (Exception e) {
             Log.e(TAG, "не удалось сохранить список серверов");
@@ -220,21 +235,56 @@ final class Store {
 
     /** Удалить источник целиком вместе с его узлами. */
     boolean removeSource(String id) {
-        JSONArray src = sources();
+        long expected = revision;
+        JSONArray src;
+        try {
+            src = readSources();
+        } catch (Exception e) {
+            return false;
+        }
         JSONArray kept = new JSONArray();
         for (int i = 0; i < src.length(); i++) {
             JSONObject o = src.optJSONObject(i);
             if (o != null && !id.equals(o.optString("id"))) kept.put(o);
         }
-        return writeSources(kept);
+        return writeSources(kept, expected, true);
     }
 
-    /**
-     * Добавить узлы в источник.
-     *
-     * @param sourceUrl адрес подписки либо null для ручных ссылок
-     */
-    Result add(String text, String sourceUrl) {
+    // Создаём до постановки в очередь. Удаление отменяет и незапущенные
+    // запросы всей старой очереди, и отложенные ответы, включая повторный
+    // импорт того же адреса. Сеть и Keystore не держат блокировку.
+    final class PendingImport {
+        private final long queued = revision;
+
+        private PendingImport() {}
+
+        Result add(String text) {
+            long expected;
+            synchronized (STORE_LOCK) {
+                if (queued < lastRemoval) return Result.failure("список серверов изменился");
+                expected = revision;
+            }
+            if (text.regionMatches(true, 0, "http://", 0, 7)
+                    || text.regionMatches(true, 0, "https://", 0, 8)) {
+                try {
+                    return saveImport(Subscriptions.fetch(text), text, expected);
+                } catch (Subscriptions.Failure e) {
+                    return Result.failure(e.getMessage());
+                } catch (Exception e) {
+                    // Сетевые исключения могут содержать полный URL с токеном.
+                    return Result.failure("не удалось загрузить подписку");
+                }
+            }
+            return saveImport(text, null, expected);
+        }
+    }
+
+    PendingImport beginImport() {
+        synchronized (STORE_LOCK) { return new PendingImport(); }
+    }
+
+    private Result saveImport(String text, String sourceUrl, long expected) {
+        if (expected != revision) return Result.failure("список серверов изменился");
         if (!MethodCore.isAvailable()) {
             return Result.failure("общий слой недоступен: библиотека не загрузилась");
         }
@@ -250,7 +300,7 @@ final class Store {
             }
 
             String id = sourceUrl == null || sourceUrl.isEmpty() ? "manual" : sourceUrl;
-            JSONArray src = sources();
+            JSONArray src = readSources();
             JSONArray out = new JSONArray();
             boolean replaced = false;
 
@@ -284,11 +334,11 @@ final class Store {
                         .put("profiles", fresh));
             }
 
-            if (!writeSources(out)) return Result.failure("не удалось сохранить серверы");
+            if (!writeSources(out, expected, false)) return Result.failure("не удалось сохранить серверы");
             Log.i(TAG, "добавлено узлов " + fresh.length() + ", негодных строк " + bad);
             return Result.success(fresh.length(), bad);
-        } catch (Throwable t) {
-            return Result.failure(String.valueOf(t.getMessage()));
+        } catch (Exception e) {
+            return Result.failure("не удалось прочитать данные серверов");
         }
     }
 
@@ -300,11 +350,6 @@ final class Store {
         } catch (Throwable t) {
             return "Подписка";
         }
-    }
-
-    /** Ручные ссылки. */
-    Result add(String text) {
-        return add(text, null);
     }
 
     /**
@@ -329,19 +374,25 @@ final class Store {
         synchronized (STORE_LOCK) {
             prefs.edit().remove(KEY_SOURCES).remove(KEY_PROFILES)
                     .remove(KEY_SELECTED).remove(KEY_SUBSCRIPTIONS).apply();
+            lastRemoval = ++revision;
         }
     }
 
     List<String> subscriptions() {
-        List<String> out = new ArrayList<>();
         try {
-            String raw = prefs.getString(KEY_SUBSCRIPTIONS, "[]");
-            JSONArray a = new JSONArray(Secrets.open(raw));
-            for (int i = 0; i < a.length(); i++) out.add(a.getString(i));
-            if (!Secrets.isSealed(raw) && !out.isEmpty())
-                migrate(KEY_SUBSCRIPTIONS, raw);
-        } catch (Exception ignored) {
+            return readSubscriptions();
+        } catch (Exception e) {
+            return new ArrayList<>();
         }
+    }
+
+    private List<String> readSubscriptions() throws Exception {
+        List<String> out = new ArrayList<>();
+        String raw = prefs.getString(KEY_SUBSCRIPTIONS, "[]");
+        JSONArray a = new JSONArray(Secrets.open(raw));
+        for (int i = 0; i < a.length(); i++) out.add(a.getString(i));
+        if (!Secrets.isSealed(raw) && !out.isEmpty())
+            migrate(KEY_SUBSCRIPTIONS, raw);
         return out;
     }
 

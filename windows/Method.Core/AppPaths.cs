@@ -15,7 +15,7 @@ public static class AppPaths
 
     /// <summary>
     /// Общий каталог: сюда извлекается движок и сюда же привилегированная часть
-    /// пишет конфигурацию и свой журнал. Права на него урезаются при установке —
+    /// пишет свой журнал. Права на него урезаются при установке —
     /// каталог, из которого SYSTEM запускает исполняемый файл, обязан быть
     /// недоступен на запись обычному пользователю, иначе это готовое повышение
     /// привилегий.
@@ -23,8 +23,8 @@ public static class AppPaths
     public static string ProgramDataDir =>
         Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData), ProductName);
 
-    /// <summary>Конфигурация sing-box, которую запускает привилегированная часть.</summary>
-    public static string ConfigFile => Path.Combine(ProgramDataDir, "config.json");
+    /// <summary>Только для удаления файла старых версий службы.</summary>
+    public static string LegacyConfigFile => Path.Combine(ProgramDataDir, "config.json");
 
     /// <summary>Движок в установленном виде.</summary>
     public static string EngineFile => Path.Combine(ProgramDataDir, "sing-box.exe");
