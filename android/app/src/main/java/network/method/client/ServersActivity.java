@@ -52,6 +52,12 @@ public final class ServersActivity extends Activity {
     private LinearLayout column;
     private TextView summary;
 
+    @Override protected void onDestroy() {
+        worker.shutdown();
+        ui.removeCallbacksAndMessages(null);
+        super.onDestroy();
+    }
+
     @Override
     protected void onCreate(Bundle saved) {
         super.onCreate(saved);
@@ -254,7 +260,7 @@ public final class ServersActivity extends Activity {
                 .setMessage("Вместе с источником уйдёт " + nodes + " "
                         + Ui.plural(nodes, "узел", "узла", "узлов") + ".")
                 .setPositiveButton("Удалить", (d, w) -> {
-                    store.removeSource(id);
+                    if (!store.removeSource(id)) toast("Не удалось удалить источник");
                     rebuild();
                 })
                 .setNegativeButton("Отмена", null)
@@ -509,14 +515,14 @@ public final class ServersActivity extends Activity {
                     Store.Result r = store.add(Subscriptions.fetch(url), url);
                     if (r.ok) added += r.added; else failed++;
                 } catch (Throwable t) {
-                    Log.w(TAG, "подписка не забралась (" + url + "): " + t);
+                    Log.w(TAG, "сбой обновления: " + t.getClass().getSimpleName());
                     failed++;
                 }
             }
             toast(failed == 0
                     ? "обновлено, узлов: " + added
                     : "обновлено, узлов: " + added + "; не забралось подписок: " + failed);
-            ui.post(this::rebuild);
+            ui.post(() -> { if (!isDestroyed()) rebuild(); });
         });
     }
 
@@ -526,7 +532,6 @@ public final class ServersActivity extends Activity {
             String source = null;
             if (text.startsWith("http://") || text.startsWith("https://")) {
                 payload = Subscriptions.fetch(text);
-                store.rememberSubscription(text);
                 source = text;
             }
             Store.Result r = store.add(payload, source);
@@ -535,14 +540,13 @@ public final class ServersActivity extends Activity {
                         + Ui.plural(r.added, "узел", "узла", "узлов")
                         + (r.rejected > 0 ? ", негодных строк: " + r.rejected : "")
                     : "не вышло: " + r.message);
-            ui.post(this::rebuild);
+            ui.post(() -> { if (!isDestroyed()) rebuild(); });
         } catch (Throwable t) {
             toast("ошибка: " + t.getMessage());
         }
     }
 
     private void toast(String text) {
-        Log.i(TAG, text);
         ui.post(() -> android.widget.Toast.makeText(this, text,
                 android.widget.Toast.LENGTH_LONG).show());
     }

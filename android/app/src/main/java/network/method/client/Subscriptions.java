@@ -43,7 +43,11 @@ final class Subscriptions {
         ByteArrayOutputStream out = new ByteArrayOutputStream();
         byte[] buf = new byte[8192];
         int n;
-        while ((n = in.read(buf)) > 0) out.write(buf, 0, n);
+        while ((n = in.read(buf)) > 0) {
+            if (out.size() + n > 8 * 1024 * 1024)
+                throw new IllegalArgumentException("подписка больше 8 МБ");
+            out.write(buf, 0, n);
+        }
         return new String(out.toByteArray(), StandardCharsets.UTF_8);
     }
 

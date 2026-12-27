@@ -97,7 +97,9 @@ final class ClashApi {
     // ───────────────────────────── внутреннее ─────────────────────────────
 
     private String request(String method, String path, String body) throws Exception {
-        HttpURLConnection c = (HttpURLConnection) new URL(base + path).openConnection();
+        HttpURLConnection c = (HttpURLConnection) new URL(base + path).openConnection(java.net.Proxy.NO_PROXY);
+        c.setInstanceFollowRedirects(false);
+        c.setUseCaches(false);
         try {
             c.setRequestMethod(method);
             c.setConnectTimeout(3000);

@@ -27,7 +27,7 @@ open Method.xcodeproj
 Отдельно движок можно проверить так:
 
 ```sh
-cd core && cargo test
+cd core && cargo test --workspace
 ```
 
 ## Релизная сборка
@@ -55,18 +55,22 @@ cd macos && ./Scripts/release.sh
 
 ## Что нужно
 
-- Android SDK с build-tools 35 и новее, платформа android-36
-- JDK 17 — подойдёт тот, что идёт с Android Studio
+- Android SDK с build-tools 37.0.0, 36.1.0 или 35.0.0 и платформой android-36.1
+- JDK 17+ из Android Studio или через `JAVA_HOME`
 - Rust с целями `aarch64-linux-android`, `armv7-linux-androideabi`,
   `x86_64-linux-android` и Android NDK
-- `libbox.aar` из [sing-box](https://github.com/SagerNet/sing-box) — ядро
-  собирается в библиотеку и работает ВНУТРИ процесса приложения, потому что
-  на Android нельзя запустить отдельный привилегированный процесс. Файл в
-  репозиторий не входит: положите его в `android/app/libs/libbox.aar`.
+- Go, Python 3 и patch для сборки libbox. Проверено с Go 1.27.1 и NDK 28.2.13676358.
 
 ## Шаги
 
+Из корня репозитория выполните команды ниже. Укажите `ANDROID_HOME`,
+`ANDROID_NDK_HOME` и `JAVA_HOME`, если они отличаются от системных путей.
+Для первой сборки нужен доступ к модулям Go. Бинарный AAR в Git не хранится.
+
 ```sh
+# sing-box 1.13.13 с исправлением остановки gVisor
+./android/build-libbox.sh
+
 # общий слой под три архитектуры
 cd core && ./Scripts/build-android.sh
 
@@ -74,14 +78,35 @@ cd core && ./Scripts/build-android.sh
 cd ../android && ./build-apk.sh
 ```
 
-Готовый пакет — `android/dist/Method-android-debug.apk`.
+Скрипт libbox сверяет суммы модулей, копирует исходники во временный
+каталог и применяет [исправление sing-tun](android/libbox/detach.patch).
+При отключении обработчика gVisor вызов `Attach(nil)` должен дойти до
+драйвера без обёртки. Иначе Android может удерживать интерфейс даже после
+закрытия дескрипторов. Адаптер `method_monitor.go` согласует методы
+`MyInterface` и `MyInterfaces` в зависимостях этой версии. Старый AAR
+нужно пересобрать, иначе исправление не попадёт в APK.
+
+Готовый пакет — `android/dist/Method-android-debug.apk`. По умолчанию в APK
+попадает arm64-v8a. Для всех архитектур задайте `METHOD_GOMOBILE_TARGET=android` при сборке libbox, а при упаковке, например,
+`METHOD_ANDROID_ABIS="arm64-v8a x86_64"`. Для каждой нужны и JNI, и libbox.
+Сборка остановится, если какой-то библиотеки нет.
+
+Из корня репозитория запустите проверки правил приложений и выбора маршрута.
+Для тестов нужен JAR библиотеки org.json и JDK 17+ в PATH.
+
+```sh
+JSON_JAR=/path/to/json.jar ./android/tests/run.sh
+```
 
 ## Релизная сборка
 
+В каталоге `android` можно подготовить пакет для отдельной подписи командой
+`METHOD_UNSIGNED=1 ./build-apk.sh`. Устанавливать его можно только после подписи.
+Для собственной подписанной сборки используйте следующие команды.
+
 ```sh
 ./make-release-key.sh                     # один раз: свой ключ подписи
-METHOD_VERSION_CODE=<N> METHOD_VERSION_NAME=<x.y.z> \
-  METHOD_RELEASE=1 ./build-apk.sh
+METHOD_RELEASE=1 ./build-apk.sh
 ```
 
 Пароль спрашивается у терминала и через скрипты не проходит: пароль в
@@ -91,3 +116,23 @@ METHOD_VERSION_CODE=<N> METHOD_VERSION_NAME=<x.y.z> \
 
 Отладочный ключ генерируется на месте и годится только для отладки: сборка,
 подписанная им, не встанет поверх выпущенной, и наоборот.
+
+---
+
+# Windows x64
+
+Понадобятся .NET SDK 8, Rust с набором инструментов MSVC, Visual Studio
+Build Tools с C++ и Inno Setup 6. В PowerShell из корня репозитория выполните
+те же шаги, что и [проверка Windows в GitHub Actions](.github/workflows/windows.yml).
+
+```powershell
+cd windows
+./Scripts/bootstrap.ps1
+../core/Scripts/build-windows.ps1
+dotnet test Method.Core.Tests -c Release
+./Scripts/build-installer.ps1
+```
+
+Скрипт bootstrap сверяет контрольные суммы sing-box и Wintun.
+Установщик появится в `windows/Installer/Output`. Подпись Authenticode в эту
+сборку не входит.

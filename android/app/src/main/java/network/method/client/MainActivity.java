@@ -42,6 +42,7 @@ public final class MainActivity extends Activity {
         super.onCreate(saved);
         requestWindowFeature(Window.FEATURE_NO_TITLE);
         store = new Store(this);
+        worker.execute(store::subscriptions); // перенос адресов из выпуска 1.0.0
 
         // Самопроверки. JNI и Keystore ломаются ТИХО: библиотека не той
         // архитектуры, сброшенный ключ, странная прошивка — всё это выглядит
@@ -58,7 +59,23 @@ public final class MainActivity extends Activity {
         }
 
         setContentView(buildUi());
+    }
+
+    private final Runnable tick = this::tickUi;
+
+    @Override protected void onStart() {
+        super.onStart();
         tickUi();
+    }
+
+    @Override protected void onStop() {
+        ui.removeCallbacks(tick);
+        super.onStop();
+    }
+
+    @Override protected void onDestroy() {
+        worker.shutdown();
+        super.onDestroy();
     }
 
     private View buildUi() {
@@ -190,11 +207,12 @@ public final class MainActivity extends Activity {
     private void addFrom(String text) {
         try {
             String payload = text;
+            String source = null;
             if (text.startsWith("http://") || text.startsWith("https://")) {
                 payload = Subscriptions.fetch(text);
-                store.rememberSubscription(text);
+                source = text;
             }
-            Store.Result r = store.add(payload);
+            Store.Result r = store.add(payload, source);
             toast(r.ok
                     ? "добавлено узлов: " + r.added
                         + (r.rejected > 0 ? ", негодных строк: " + r.rejected : "")
@@ -220,6 +238,12 @@ public final class MainActivity extends Activity {
             // Ведём на страницу серверов, а не в диалог: человеку без серверов
             // нужен не ввод строки, а объяснение, почему список пуст.
             showServers();
+            return;
+        }
+        AppRules rules = new AppRules(this);
+        if (AppRules.MODE_ONLY.equals(rules.mode()) && rules.isEmpty()) {
+            toast("Выберите хотя бы одно приложение для туннеля");
+            startActivity(new Intent(this, AppsActivity.class));
             return;
         }
         // Разрешение на туннель спрашивается один раз, но спросить обязано
@@ -303,7 +327,7 @@ public final class MainActivity extends Activity {
             home.setReason(null);
         }
 
-        ui.postDelayed(this::tickUi, 1000);
+        ui.postDelayed(tick, 1000);
     }
 
     /**
@@ -359,7 +383,6 @@ public final class MainActivity extends Activity {
     }
 
     private void toast(String text) {
-        Log.i(TAG, text);
         runOnUiThread(() -> android.widget.Toast.makeText(this, text,
                 android.widget.Toast.LENGTH_LONG).show());
     }
