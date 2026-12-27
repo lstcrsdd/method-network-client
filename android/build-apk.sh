@@ -20,10 +20,10 @@ done
 # Версия в одном месте. Раньше она была вписана в середину вызова aapt2, и
 # поднять её перед релизом означало вспомнить, где именно она зарыта.
 #
-# versionCode — целое, которое Android сравнивает при обновлении: меньше или
-# равно установленному, и обновление не поставится. versionName видит человек.
-VERSION_CODE="${METHOD_VERSION_CODE:-12}"
-VERSION_NAME="${METHOD_VERSION_NAME:-1.0.2}"
+# versionCode — целое, которое Android сравнивает при обновлении: меньше
+# установленного, и обновление не поставится. versionName видит человек.
+VERSION_CODE="${METHOD_VERSION_CODE:-13}"
+VERSION_NAME="${METHOD_VERSION_NAME:-1.1.0}"
 
 BUILD="$(mktemp -d "${TMPDIR:-/tmp}/method-android.XXXXXXXX")"
 trap 'rm -rf "$BUILD"' EXIT
@@ -113,8 +113,8 @@ if [ "${METHOD_RELEASE:-0}" = "1" ]; then
   # Пароль не берётся из переменных окружения и не передаётся аргументом:
   # аргументы видны в списке процессов любому пользователю машины, а
   # переменные наследуются дочерними процессами и попадают в дампы. apksigner
-  # спрашивает пароль сам, у терминала.
-  KEYSTORE="${METHOD_KEYSTORE:-$HOME/.method-keys/method-release.jks}"
+  # получает пароль из терминала или через stdin из Связки ключей.
+  KEYSTORE="${METHOD_KEYSTORE:-$HOME/.method-keys/method-release-v2.p12}"
   ALIAS="${METHOD_KEY_ALIAS:-method}"
   if [ ! -f "$KEYSTORE" ]; then
     echo "Релизного ключа нет: $KEYSTORE" >&2
@@ -123,7 +123,20 @@ if [ "${METHOD_RELEASE:-0}" = "1" ]; then
   fi
 
   APK="$OUT/Method-android-$VERSION_NAME.apk"
-  "$BT/apksigner" sign --ks "$KEYSTORE" --ks-key-alias "$ALIAS" --out "$APK" "$BUILD/aligned.apk"
+  if [ "${METHOD_USE_KEYCHAIN:-0}" = "1" ]; then
+    # Пароль передаётся по каналу прямо из Связки ключей в apksigner.
+    /usr/bin/security find-generic-password -s "network.method.client.android.release.v2" -a "$ALIAS" -w |
+      "$BT/apksigner" sign --ks "$KEYSTORE" --ks-key-alias "$ALIAS" --ks-pass stdin --v4-signing-enabled false \
+        --out "$BUILD/signed.apk" "$BUILD/aligned.apk"
+    fingerprint="$("$BT/apksigner" verify --print-certs "$BUILD/signed.apk" | awk '/certificate SHA-256 digest:/ {print $NF}' | sort -u)"
+    [ "$fingerprint" = "2cb01bd16fc43f97ff64ebd18aa45c34544f9f7bdd82ba86c39331b56237d490" ] || {
+      echo "Не совпадает сертификат Method 1.1.0" >&2
+      exit 1
+    }
+    mv "$BUILD/signed.apk" "$APK"
+  else
+    "$BT/apksigner" sign --ks "$KEYSTORE" --ks-key-alias "$ALIAS" --out "$APK" "$BUILD/aligned.apk"
+  fi
   "$BT/apksigner" verify --print-certs "$APK" | grep -iE "SHA-256 digest|verif" | sed 's/^/  /'
 
   echo
