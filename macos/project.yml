@@ -71,8 +71,8 @@ targets:
       # Номер сборки — отдельное монотонное целое; пустой CFBundleVersion
       # означает для macOS «версии нет», и две разные сборки одного 1.0.0
       # неразличимы ни для launchd, ни для будущего апдейтера.
-      MARKETING_VERSION: "1.0.1"
-      CURRENT_PROJECT_VERSION: "8"
+      MARKETING_VERSION: "1.0.2"
+      CURRENT_PROJECT_VERSION: "9"
       # Только arm64. Встроенное ядро sing-box собрано под darwin-arm64, и
       # универсальный бандл на Intel-маке дал бы худший из исходов: приложение
       # запускается, а туннель молча не поднимается. Пусть лучше macOS честно
@@ -141,8 +141,8 @@ targets:
       CODE_SIGN_STYLE: Manual
       # Демон едет внутри Method.app — версия должна совпадать с версией
       # приложения, иначе в комплекте окажется безымянный по версии бинарь.
-      MARKETING_VERSION: "1.0.1"
-      CURRENT_PROJECT_VERSION: "8"
+      MARKETING_VERSION: "1.0.2"
+      CURRENT_PROJECT_VERSION: "9"
 
 schemes:
   Method:

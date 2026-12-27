@@ -84,27 +84,12 @@ public sealed partial class MainViewModel
             return "Такая подписка уже добавлена.";
 
         var item = new SubscriptionItem(new Subscription { Url = url, Name = HostOf(url) });
-        var error = await RefreshAsync(item).ConfigureAwait(true);
-
-        // Не приехало ничего — не заводим запись: пустая подписка в списке выглядит
-        // рабочей и молчит о причине.
-        if (error is not null && item.Servers.Count == 0)
-        {
-            RemoveServersOf(item.Id);
-            return error;
-        }
-
-        Subscriptions.Add(item);
-
-        // Раскладку узлов по подпискам — заново, уже с новой подпиской в списке.
-        // Загрузка раскладывала их сама, но до того, как подписка сюда попала, и
-        // своей подписки не находила: узлы были загружены и сохранены, а в списке
-        // стояло «0 серверов» до перезапуска клиента.
-        RebuildGroups();
+        var error = await RefreshAsync(item, adding: true).ConfigureAwait(true);
+        if (error is not null) return error;
 
         SaveAll();
         NotifyGroupsChanged();
-        return error;
+        return null;
     }
 
     [RelayCommand]
@@ -138,8 +123,9 @@ public sealed partial class MainViewModel
                 "Удалить").ConfigureAwait(true))
             return;
 
-        RemoveServersOf(item.Id);
         Subscriptions.Remove(item);
+        ReplaceServers(item.Id, []);
+        RebuildGroups();
 
         SaveAll();
         NotifyGroupsChanged();
@@ -148,22 +134,23 @@ public sealed partial class MainViewModel
     /// <summary>
     /// Загрузить подписку заново и заменить её узлы. Возвращает текст отказа или пусто.
     /// </summary>
-    private async Task<string?> RefreshAsync(SubscriptionItem item)
+    private async Task<string?> RefreshAsync(SubscriptionItem item, bool adding = false)
     {
+        // Между снимком списка для таймера и началом запроса подписку могли удалить.
+        if (item.IsRefreshing || (!adding && !Subscriptions.Contains(item))) return null;
         item.IsRefreshing = true;
 
         try
         {
             var result = await _subscriptions.FetchAsync(item.Url).ConfigureAwait(true);
 
-            // Что было выбрано — то и останется выбранным: обновление подписки не
-            // повод молча переключить человека на другой сервер.
-            var selected = SelectedServer?.Profile;
+            // Пока шла загрузка, человек мог удалить подписку или повторить импорт.
+            if (!adding && !Subscriptions.Contains(item)) return null;
+            if (adding && Subscriptions.Any(s => string.Equals(s.Url, item.Url, StringComparison.OrdinalIgnoreCase)))
+                return "Такая подписка уже добавлена.";
 
-            RemoveServersOf(item.Id);
-
-            foreach (var profile in result.Profiles)
-                Servers.Add(new ServerItem(new StoredProfile { Profile = profile, SubscriptionId = item.Id }));
+            var profiles = SubscriptionRefresh.Replace(item.Id, Servers.Select(s => s.Stored), result.Profiles);
+            var servers = profiles.Select(p => new ServerItem(p)).ToArray();
 
             item.Subscription = item.Subscription with
             {
@@ -180,7 +167,8 @@ public sealed partial class MainViewModel
                 ExpiresAt = result.ExpiresAt,
             };
 
-            RestoreSelection(selected);
+            if (adding) Subscriptions.Add(item);
+            ReplaceServers(item.Id, servers);
 
             // Узлы новые — прежние отметки к ним не относятся. Проверяем сразу,
             // а не через десять минут.
@@ -207,24 +195,23 @@ public sealed partial class MainViewModel
         }
     }
 
-    private void RemoveServersOf(Guid subscriptionId)
+    private void ReplaceServers(Guid id, ServerItem[] updated)
     {
-        foreach (var item in Servers.Where(s => s.Stored.SubscriptionId == subscriptionId).ToArray())
-            Servers.Remove(item);
-    }
-
-    /// <summary>Вернуть выбор на тот же узел после замены списка.</summary>
-    private void RestoreSelection(ServerProfile? previous)
-    {
-        if (previous is null)
+        var previous = SelectedServer?.Stored;
+        var position = Servers.Count;
+        for (var i = Servers.Count - 1; i >= 0; i--)
         {
-            SelectedServer ??= Servers.FirstOrDefault();
-            return;
+            if (Servers[i].Stored.SubscriptionId != id) continue;
+            position = i;
+            Servers.RemoveAt(i);
         }
+        foreach (var server in updated) Servers.Insert(position++, server);
 
-        SelectedServer = Servers.FirstOrDefault(s => IsSameNode(s.Profile, previous))
-                         ?? SelectedServer
-                         ?? Servers.FirstOrDefault();
+        if (previous?.SubscriptionId == id)
+            SelectedServer = updated.FirstOrDefault(s => s.Profile.Id == previous.Id)
+                             ?? updated.FirstOrDefault() ?? Servers.FirstOrDefault();
+        else
+            SelectedServer ??= Servers.FirstOrDefault();
     }
 
     /// <summary>Разложить общий список узлов по подпискам, а внутри — по странам.</summary>

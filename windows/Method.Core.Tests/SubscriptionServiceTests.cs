@@ -28,6 +28,23 @@ public class SubscriptionServiceTests
         "vless://11111111-2222-3333-4444-555555555555@203.0.113.20:443" +
         "?security=reality&pbk=PUBKEY&sni=www.example.org&type=grpc&serviceName=svc#FI";
 
+    [Fact]
+    public async Task Плохой_порт_не_вытесняет_рабочие_узлы()
+    {
+        const string invalid = """
+            {"type":"hysteria2","server":"bad.example","server_port":65536,"password":"test"}
+            """;
+        const string valid = """
+            {"type":"hysteria2","server":"ok.example","server_port":443,"password":"test"}
+            """;
+        var mixed = await Fetch(Ok($$"""{"outbounds":[{{invalid}},{{valid}}]}"""));
+        Assert.Equal("ok.example", Assert.Single(mixed.Profiles).Host);
+        Assert.Equal(1, mixed.SkippedCount);
+        var error = await Assert.ThrowsAsync<SubscriptionException>(
+            () => Fetch(Ok($$"""{"outbounds":[{{invalid}}]}""")));
+        Assert.Equal(SubscriptionFailure.Empty, error.Failure);
+    }
+
     // MARK: Форматы тела
 
     [Fact]

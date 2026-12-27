@@ -9,6 +9,8 @@
 using System.Text.Json;
 using Method.Core.Core;
 using Method.Core.Models;
+using Method.Core.Storage;
+using Method.Core.Subscriptions;
 using Xunit;
 
 namespace Method.Core.Tests;
@@ -46,6 +48,41 @@ public class LaneRoutingTests
         root.GetProperty("route").GetProperty("rules").EnumerateArray()
             .First(r => r.TryGetProperty("domain_suffix", out var d)
                         && d.EnumerateArray().Any(v => v.GetString() == value));
+
+    [Fact]
+    public void Обновление_подписки_сохраняет_узел_сценария_и_применяет_новые_параметры()
+    {
+        using var sample = JsonDocument.Parse(File.ReadAllText(Path.Combine(AppContext.BaseDirectory, "desktop-refresh-v1.json")));
+        var fixture = sample.RootElement;
+        ServerProfile[] Parse(string name) => fixture.GetProperty(name).EnumerateArray()
+            .Select(line => ShareLinkParser.Parse(line.GetString()!)).ToArray();
+        var before = Parse("before");
+        var after = Parse("after");
+        var expected = fixture.GetProperty("previousIndex").Deserialize<int?[]>()!;
+        var id = Guid.NewGuid();
+        var stored = before.Select(p => new StoredProfile { Profile = p, SubscriptionId = id })
+            .Prepend(new StoredProfile { Profile = before[1] with { Id = Guid.NewGuid() } })
+            .Prepend(new StoredProfile { Profile = before[1] with { Id = Guid.NewGuid() }, SubscriptionId = Guid.NewGuid() });
+        var updated = SubscriptionRefresh.Replace(id, stored, after);
+        Assert.Equal(expected.Length, updated.Length);
+        Assert.Equal(updated.Length, updated.Select(s => s.Id).Distinct().Count());
+        for (var i = 0; i < updated.Length; i++)
+        {
+            var expectedId = expected[i] is int index ? before[index].Id : after[i].Id;
+            Assert.Equal(id, updated[i].SubscriptionId);
+            Assert.Equal(after[i] with { Id = expectedId }, updated[i].Profile);
+        }
+
+        var rule = new RouteRule
+        {
+            Value = "service.example", Match = RouteMatch.Domain, Aim = RouteAim.Node, Node = before[1].Id,
+        };
+        var root = Build(Main, [rule], updated.Where(s => s.Id == rule.Node).Select(s => s.Profile).ToArray());
+        var tag = RuleFor(root, rule.Value).GetProperty("outbound").GetString();
+        Assert.StartsWith("lane-", tag, StringComparison.Ordinal);
+        var outbound = root.GetProperty("outbounds").EnumerateArray().Single(o => o.GetProperty("tag").GetString() == tag);
+        Assert.Equal("two", outbound.GetProperty("password").GetString());
+    }
 
     [Fact]
     public void Узел_полосы_становится_отдельным_исходящим()

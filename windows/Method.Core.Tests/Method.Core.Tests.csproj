@@ -14,6 +14,7 @@
   </ItemGroup>
 
   <ItemGroup>
+    <None Include="../../tests/desktop-refresh-v1.json" Link="desktop-refresh-v1.json" CopyToOutputDirectory="PreserveNewest" />
     <ProjectReference Include="..\Method.Core\Method.Core.csproj" />
   </ItemGroup>
 
