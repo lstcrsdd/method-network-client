@@ -46,3 +46,4 @@ jobs:
           macos/Scripts/test-subscriptions.sh
           macos/Scripts/test-split-routing.sh
           macos/Scripts/test-helper-lifecycle.sh
+          macos/Scripts/test-packet-filter.sh

@@ -13,6 +13,23 @@ import os.log
 final class MethodAppDelegate: NSObject, NSApplicationDelegate {
     private static let log = OSLog(subsystem: "network.method.client", category: "Crash")
 
+    @MainActor
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        Task { @MainActor in
+            var quit = await MethodController.shared.stopBeforeQuit()
+            if !quit {
+                let alert = NSAlert()
+                alert.messageText = "Отключение не подтверждено"
+                alert.informativeText = "Туннель или защита сети могут остаться включёнными. Вернитесь в Method, чтобы повторить отключение."
+                alert.addButton(withTitle: "Вернуться")
+                alert.addButton(withTitle: "Выйти")
+                quit = alert.runModal() == .alertSecondButtonReturn
+            }
+            sender.reply(toApplicationShouldTerminate: quit)
+        }
+        return .terminateLater
+    }
+
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSSetUncaughtExceptionHandler { exception in
             os_log("Необработанное исключение: %{public}@ — %{public}@\n%{public}@",
@@ -63,14 +80,14 @@ struct MethodApp: App {
                 }
             }
             Divider()
-            Button(controller.isConnected ? "Отключить" : "Подключить") {
+            Button(controller.connectionAction) {
                 controller.toggleConnection()
             }
             // Во время подключения кнопку НЕ блокируем: `toggleConnection`
             // трактует нажатие как отмену. Заблокированная кнопка означала,
             // что из строки статуса нельзя прервать затянувшуюся попытку —
             // единственным выходом оставалось открыть окно.
-            .disabled(controller.selected == nil)
+            .disabled(!controller.canToggleConnection)
             SettingsLink {
                 Text("Настройки…")
             }
@@ -89,6 +106,7 @@ struct MethodApp: App {
     }
 
     private var trayStatus: String {
+        if controller.isStopping { return "Method отключается…" }
         switch controller.state {
         case .connected: return "Method подключён"
         case .connecting: return "Method подключается…"

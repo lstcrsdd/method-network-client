@@ -18,7 +18,14 @@ final class PacketFilterKillSwitch {
     private let tokenURL: URL
     private let queue: DispatchQueue
 
-    private init(anchor: String, stateDirectory: URL) {
+    typealias Backend = ([String], String?) throws -> String
+    private let backend: Backend?
+    private var activeToken: String?
+    private var rulesLoaded = false
+    var hasActiveRules: Bool { queue.sync { rulesLoaded } }
+
+    init(anchor: String, stateDirectory: URL, backend: Backend? = nil) {
+        self.backend = backend
         self.anchor = anchor
         self.stateDirectory = stateDirectory
         self.tokenURL = stateDirectory.appendingPathComponent("pf-enable-token")
@@ -27,7 +34,7 @@ final class PacketFilterKillSwitch {
 
     /// Снимает оставшиеся после аварийного завершения правила и PF enable-reference.
     func recoverAfterUnexpectedExit() {
-        queue.sync { disableLocked(ignoreErrors: true) }
+        queue.sync { try? disableLocked(recovering: true) }
     }
 
     func setEnabled(
@@ -39,75 +46,88 @@ final class PacketFilterKillSwitch {
             if enabled {
                 try enableLocked(interface: interface, allowedServerHosts: allowedServerHosts)
             } else {
-                disableLocked(ignoreErrors: true)
+                try disableLocked()
             }
         }
     }
 
-    func disable() {
-        queue.sync { disableLocked(ignoreErrors: true) }
+    func disable() throws {
+        try queue.sync { try disableLocked() }
     }
 
     private func enableLocked(interface: String, allowedServerHosts: [String]) throws {
-        disableLocked(ignoreErrors: true)
-        guard interface.range(of: #"^[A-Za-z][A-Za-z0-9]{0,15}$"#, options: .regularExpression) != nil else {
+        guard !interface.hasPrefix("lo"),
+              interface.range(of: #"\A[A-Za-z][A-Za-z0-9]{0,15}\z"#, options: .regularExpression) != nil else {
             throw killSwitchError("Недопустимое имя сетевого интерфейса")
         }
-
         let hosts = Array(Set(allowedServerHosts)).sorted()
         guard !hosts.isEmpty, hosts.allSatisfy(isIPAddress) else {
             throw killSwitchError("Kill Switch принимает только IP-адреса VPN-нод")
         }
-
         let rules = buildRules(interface: interface, allowedServerHosts: hosts)
-        try runPF(["-a", anchor, "-f", "-"], standardInput: rules)
-
-        let enableOutput: String
-        do {
-            enableOutput = try runPF(["-E"])
-        } catch {
-            disableLocked(ignoreErrors: true)
-            throw error
+        // Одна ссылка PF на всю сессию. Загрузка нового набора правил в
+        // anchor атомарна. Ошибка загрузки не должна сбрасывать старый набор.
+        if activeToken != nil {
+            try runPF(["-a", anchor, "-f", "-"], standardInput: rules)
+            rulesLoaded = true
+            return
         }
-        guard let token = parseToken(enableOutput) else {
-            disableLocked(ignoreErrors: true)
+
+        // Если уборка на старте завершилась отказом, сначала вернуть прежнюю
+        // ссылку. Второй токен поверх невозвращённого не берём.
+        if let old = try storedToken() {
+            try releaseToken(old)
+        }
+        try FileManager.default.createDirectory(at: stateDirectory, withIntermediateDirectories: true,
+                                                attributes: [.posixPermissions: 0o700])
+        let output = try runPF(["-E"])
+        guard let token = parseToken(output) else {
             throw killSwitchError("pfctl не вернул enable-token")
         }
-
+        activeToken = token
         do {
-            try FileManager.default.createDirectory(
-                at: stateDirectory,
-                withIntermediateDirectories: true
-            )
             try token.write(to: tokenURL, atomically: true, encoding: .utf8)
-            chmod(tokenURL.path, S_IRUSR | S_IWUSR)
-            // Старые direct-соединения не должны пережить включение блокирующих правил.
-            try runPF(["-i", interface, "-F", "states"])
+            guard chmod(tokenURL.path, S_IRUSR | S_IWUSR) == 0 else {
+                throw killSwitchError("Не удалось защитить файл enable-token")
+            }
+            try runPF(["-a", anchor, "-f", "-"], standardInput: rules)
+            rulesLoaded = true
         } catch {
-            disableLocked(ignoreErrors: true)
+            // Первая загрузка не удалась. Не очищаем anchor и таблицу states.
+            try releaseToken(token)
             throw error
         }
     }
 
-    private func disableLocked(ignoreErrors: Bool) {
-        do {
-            // Сначала снимаем блокировку, затем уменьшаем PF reference count.
-            try runPF(["-a", anchor, "-F", "rules"])
-        } catch where !ignoreErrors {
-            return
-        } catch {}
+    private func storedToken() throws -> String? {
+        guard FileManager.default.fileExists(atPath: tokenURL.path) else { return nil }
+        let text = try String(contentsOf: tokenURL, encoding: .utf8)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard UInt64(text) != nil else { throw killSwitchError("Некорректный enable-token") }
+        return text
+    }
 
-        if let token = try? String(contentsOf: tokenURL, encoding: .utf8)
-            .trimmingCharacters(in: .whitespacesAndNewlines),
-           !token.isEmpty {
-            _ = try? runPF(["-X", token])
+    private func releaseToken(_ token: String) throws {
+        // Не забываем токен при отказе -X. Остановку можно повторить.
+        try runPF(["-X", token])
+        activeToken = nil
+        if FileManager.default.fileExists(atPath: tokenURL.path) {
+            try FileManager.default.removeItem(at: tokenURL)
         }
-        try? FileManager.default.removeItem(at: tokenURL)
+    }
+
+    private func disableLocked(recovering: Bool = false) throws {
+        guard recovering || rulesLoaded || activeToken != nil ||
+                FileManager.default.fileExists(atPath: tokenURL.path) else { return }
+        try runPF(["-a", anchor, "-F", "rules"])
+        rulesLoaded = false
+        if let token = try activeToken ?? storedToken() {
+            try releaseToken(token)
+        }
     }
 
     private func buildRules(interface: String, allowedServerHosts: [String]) -> String {
         var lines = [
-            "pass out quick on lo0 all",
             "pass out quick on \(interface) inet proto udp from any port 68 to 255.255.255.255 port 67 keep state",
             "pass out quick on \(interface) inet from any to { 10.0.0.0/8, 100.64.0.0/10, 169.254.0.0/16, 172.16.0.0/12, 192.168.0.0/16, 224.0.0.0/4 } keep state",
             "pass out quick on \(interface) inet6 from any to { fc00::/7, fe80::/10, ff00::/8 } keep state",
@@ -126,19 +146,20 @@ final class PacketFilterKillSwitch {
         // ПОЛЬЗОВАТЕЛЬСКИХ приложений при упавшем туннеле, а системные службы
         // Apple на macOS в туннель не заворачиваются в принципе.
         //
-        // Адреса узлов остаются в правилах дополнительно: если ядро однажды
-        // будет запускаться не от root, защита не превратится в блокировку
-        // всего разом, а продолжит пропускать хотя бы узлы.
-        lines.append("pass out quick on \(interface) all user root keep state")
+        // Состояния TCP/UDP ядра нужны для ответов на его соединения. Адресные
+        // исключения ниже временные. Не создаём по ним состояния, которые
+        // пережили бы смену узлов, и не очищаем чужие соединения в таблице PF.
+        lines.append("pass out quick on \(interface) proto { tcp, udp } all user root keep state")
         for host in allowedServerHosts where isIPAddress(host) {
             let family = host.contains(":") ? "inet6" : "inet"
-            lines.append("pass out quick on \(interface) \(family) from any to \(host) keep state")
+            lines.append("pass out quick on \(interface) \(family) from any to \(host) no state")
         }
         lines.append("block drop out quick on \(interface) all")
         return lines.joined(separator: "\n") + "\n"
     }
 
     private func isIPAddress(_ value: String) -> Bool {
+        guard !value.utf8.contains(0) else { return false }
         var ipv4 = in_addr()
         if value.withCString({ inet_pton(AF_INET, $0, &ipv4) }) == 1 { return true }
         var ipv6 = in6_addr()
@@ -157,6 +178,7 @@ final class PacketFilterKillSwitch {
 
     @discardableResult
     private func runPF(_ arguments: [String], standardInput: String? = nil) throws -> String {
+        if let backend { return try backend(arguments, standardInput) }
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/sbin/pfctl")
         process.arguments = arguments

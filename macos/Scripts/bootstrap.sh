@@ -54,7 +54,11 @@ else
 fi
 
 # 3) XcodeGen -----------------------------------------------------------------
-if [ -x "$TOOLS/xcodegen/bin/xcodegen" ] && verify_sha256 "$TOOLS/xcodegen/bin/xcodegen" "$XG_BINARY_SHA"; then
+presets="$TOOLS/xcodegen/share/xcodegen/SettingPresets"
+if [ -x "$TOOLS/xcodegen/bin/xcodegen" ] &&
+   [ -s "$presets/base.yml" ] && [ -s "$presets/Platforms/macOS.yml" ] &&
+   [ -s "$presets/Configs/debug.yml" ] && [ -s "$presets/Configs/release.yml" ] &&
+   verify_sha256 "$TOOLS/xcodegen/bin/xcodegen" "$XG_BINARY_SHA"; then
   say "XcodeGen уже на месте"
 else
   say "Скачиваю XcodeGen ${XCODEGEN_VERSION}…"

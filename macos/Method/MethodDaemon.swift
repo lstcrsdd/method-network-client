@@ -202,9 +202,32 @@ final class MethodDaemon: ObservableObject {
             withServiceAsync(onUnavailable: {
                 if once.fire() { cont.resume(returning: (false, self.diagnoseAuthorization())) }
             }) { service, done in
-                service.setKillSwitch(enabled: enabled, interface: interface,
-                                      allowedServerHosts: allowedHosts) { ok, err in
-                    if once.fire() { cont.resume(returning: (ok, err)) }
+                service.getVersion { version in
+                    guard !enabled || MethodHelperStatus(version).supportsProtectedPause else {
+                        if once.fire() {
+                            cont.resume(returning: (false, "Для защиты сети перезапустите демон Method в настройках."))
+                        }
+                        done()
+                        return
+                    }
+                    service.setKillSwitch(enabled: enabled, interface: interface,
+                                          allowedServerHosts: allowedHosts) { ok, err in
+                        if once.fire() { cont.resume(returning: (ok, err)) }
+                        done()
+                    }
+                }
+            }
+        }
+    }
+
+    func helperStatus() async -> MethodHelperStatus? {
+        await withCheckedContinuation { cont in
+            let once = OnceFlag()
+            withServiceAsync(timeout: 8, onUnavailable: {
+                if once.fire() { cont.resume(returning: nil) }
+            }) { service, done in
+                service.getVersion { version in
+                    if once.fire() { cont.resume(returning: MethodHelperStatus(version)) }
                     done()
                 }
             }
@@ -309,8 +332,7 @@ final class MethodDaemon: ObservableObject {
 
     /// Вытаскивает N из строки вида "1.0.0 (Method Helper) proto=2".
     static func parseRevision(from version: String) -> Int? {
-        guard let range = version.range(of: methodVPNHelperRevisionPrefix) else { return nil }
-        return Int(version[range.upperBound...].prefix { $0.isNumber })
+        MethodHelperStatus(version).revision
     }
 
     // MARK: - XPC
