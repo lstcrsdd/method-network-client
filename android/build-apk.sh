@@ -22,8 +22,8 @@ done
 #
 # versionCode — целое, которое Android сравнивает при обновлении: меньше
 # установленного, и обновление не поставится. versionName видит человек.
-VERSION_CODE="${METHOD_VERSION_CODE:-13}"
-VERSION_NAME="${METHOD_VERSION_NAME:-1.1.0}"
+VERSION_CODE="${METHOD_VERSION_CODE:-14}"
+VERSION_NAME="${METHOD_VERSION_NAME:-1.1.1}"
 
 BUILD="$(mktemp -d "${TMPDIR:-/tmp}/method-android.XXXXXXXX")"
 trap 'rm -rf "$BUILD"' EXIT
