@@ -8,6 +8,7 @@
 
 using System.Diagnostics;
 using Method.Core;
+using Method.Core.Tunnel;
 using System.Runtime.Versioning;
 
 namespace Method.App.Services;
@@ -29,6 +30,7 @@ namespace Method.App.Services;
 public static class KillSwitch
 {
     private const string RulePrefix = "Method KillSwitch";
+    private static readonly KillSwitchPolicy Policy = new(Path.Combine(AppPaths.ProgramDataDir, "killswitch.on"));
 
     private static readonly string[] RuleNames =
         ["Engine", "Tunnel", "Loopback", "LAN", "DHCP-out"];
@@ -70,18 +72,10 @@ public static class KillSwitch
             //    трафик приложений в туннель — нет: человек видит «подключено» при
             //    полностью мёртвом интернете.
             if (!AllowTunnelInterface(tunnelInterfaceName, out var tunnelError))
-            {
-                LastError = $"правило для адаптера туннеля не создано ({tunnelError}) — блокировка не применена";
-                RemoveRules();
-                return false;
-            }
+                return Rollback($"правило для адаптера туннеля не создано ({tunnelError})");
 
             if (engineCode != 0)
-            {
-                LastError = $"правило для движка не создано (netsh {engineCode}: {engineOutput}) — блокировка не применена";
-                RemoveRules();
-                return false;
-            }
+                return Rollback($"правило для движка не создано (netsh {engineCode}: {engineOutput})");
 
             // 3. Блокируем исходящий по умолчанию. Входящий оставляем как был.
             //
@@ -89,32 +83,31 @@ public static class KillSwitch
             // действиями нас убьют, отметка останется — и следующий запуск вернёт
             // политику. Ошибка в эту сторону возвращает человеку интернет; ошибка
             // в обратную оставляет машину без сети и без объяснения.
-            SetMarker();
-
-            var blockCode = Netsh(
-                "advfirewall set allprofiles firewallpolicy blockinbound,blockoutbound", out var blockOutput);
-
-            if (blockCode != 0)
+            var applied = Policy.Enable(() =>
             {
-                LastError = $"политика блокировки не применена (netsh {blockCode}: {blockOutput})";
-                ClearMarker();
-                RemoveRules();
-                return false;
-            }
+                var code = Netsh(
+                    "advfirewall set allprofiles firewallpolicy blockinbound,blockoutbound", out var output);
+                if (code != 0) LastError = $"политика блокировки не применена (netsh {code}: {output})";
+                return code == 0;
+            });
+            if (!applied) return Rollback(LastError ?? "не удалось включить блокировку");
 
             LastError = null;
             return true;
         }
         catch (Exception e)
         {
-            // Kill switch может не включиться, но ронять привилегированную часть он
-            // не должен. При этом машину нельзя оставить наполовину заблокированной,
-            // поэтому снимаем принудительно: политику мы к этому моменту могли
-            // применить, а отметку — не успеть.
-            LastError = e.Message;
-            try { Disable(force: true); } catch { /* больше сделать нечего */ }
-            return false;
+            return Rollback(e.Message);
         }
+    }
+
+    private static bool Rollback(string reason)
+    {
+        // При повторном включении могла остаться политика прошлой сессии.
+        // Снимаем её только по нашей отметке, сохраняя исходную причину сбоя.
+        var restored = Disable();
+        LastError = restored ? reason : $"{reason}. Не удалось снять блокировку: {LastError}";
+        return false;
     }
 
     /// <summary>
@@ -135,72 +128,27 @@ public static class KillSwitch
     {
         try
         {
-            if (!force && !MarkerExists())
-            {
-                // Политику ставили не мы. Свои правила всё равно уберём: они
-                // безвредны без блокирующей политики, но и висеть им незачем.
-                RemoveRules();
-                LastError = null;
-                return true;
-            }
-
             // Сначала политика, потом правила: в обратном порядке между двумя
-            // вызовами машина осталась бы с блокировкой и без разрешений.
-            var code = Netsh(
-                "advfirewall set allprofiles firewallpolicy blockinbound,allowoutbound", out var output);
+            // вызовами машина осталась бы с блокировкой и без разрешений. При
+            // отказе оставляем и правила, и отметку для следующей попытки.
+            var restored = Policy.Disable(force, () =>
+            {
+                var code = Netsh(
+                    "advfirewall set allprofiles firewallpolicy blockinbound,allowoutbound", out var output);
+                if (code != 0) LastError = $"netsh вернул {code}: {output}";
+                return code == 0;
+            });
+            if (!restored) return false;
 
             RemoveRules();
-            ClearMarker();
-
-            if (code == 0)
-            {
-                LastError = null;
-                return true;
-            }
-
-            LastError = $"netsh вернул {code}: {output}";
-            return false;
+            LastError = null;
+            return true;
         }
         catch (Exception e)
         {
             LastError = e.Message;
             return false;
         }
-    }
-
-    /// <summary>
-    /// Отметка «блокирующую политику поставили мы». Файлом, а не полем в памяти:
-    /// смысл её именно в том, чтобы пережить падение и перезагрузку — тогда
-    /// следующий запуск вернёт машине сеть.
-    /// </summary>
-    private static string MarkerPath => Path.Combine(AppPaths.ProgramDataDir, "killswitch.on");
-
-    private static bool MarkerExists()
-    {
-        try { return File.Exists(MarkerPath); }
-        catch (IOException) { return false; }
-    }
-
-    private static void SetMarker()
-    {
-        try
-        {
-            Directory.CreateDirectory(AppPaths.ProgramDataDir);
-            File.WriteAllText(MarkerPath, DateTimeOffset.Now.ToString("O"));
-        }
-        catch (Exception)
-        {
-            // Записать не вышло. Хуже всего было бы промолчать и продолжить: тогда
-            // блокировку некому будет снять. Поэтому наружу это уйдёт как отказ
-            // включения — вызывающий увидит его в LastError.
-            LastError = "не удалось запомнить, что блокировку поставили мы";
-        }
-    }
-
-    private static void ClearMarker()
-    {
-        try { File.Delete(MarkerPath); }
-        catch (IOException) { /* останется — в следующий раз просто снимем ещё раз */ }
     }
 
     /// <summary>
@@ -337,19 +285,24 @@ public static class KillSwitch
 
             if (process is null) return -1;
 
-            // Читаем до ожидания: переполнение буфера иначе подвесит процесс, а
-            // вместе с ним и того, кто его ждёт.
-            var stdout = process.StandardOutput.ReadToEnd();
-            var stderr = process.StandardError.ReadToEnd();
+            // Срок общий для чтения обоих потоков и завершения процесса.
+            // Синхронный ReadToEnd до WaitForExit зависал без ограничения.
+            var stdout = process.StandardOutput.ReadToEndAsync();
+            var stderr = process.StandardError.ReadToEndAsync();
 
-            if (!process.WaitForExit(8000))
+            try
+            {
+                Task.WhenAll(stdout, stderr, process.WaitForExitAsync())
+                    .WaitAsync(TimeSpan.FromSeconds(8)).GetAwaiter().GetResult();
+            }
+            catch (TimeoutException)
             {
                 try { process.Kill(entireProcessTree: true); } catch { /* уже мёртв */ }
                 output = "превышено время ожидания netsh";
                 return -1;
             }
 
-            output = (stdout + stderr).Trim();
+            output = (stdout.Result + stderr.Result).Trim();
             return process.ExitCode;
         }
         catch (Exception e)

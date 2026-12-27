@@ -35,95 +35,43 @@ public static class EngineValidator
         if (!File.Exists(enginePath))
             return new Result(false, $"движок не найден: {enginePath}");
 
-        var dir = ResolveCheckDirectory();
-        var configPath = Path.Combine(dir, $"check-{Guid.NewGuid():N}.json");
-
-        try
-        {
-            await File.WriteAllTextAsync(configPath, configJson, ct).ConfigureAwait(false);
-            return await RunCheckAsync(enginePath, configPath, ct).ConfigureAwait(false);
-        }
-        catch (Exception e) when (e is not OperationCanceledException)
-        {
-            return new Result(false, $"проверить конфигурацию не удалось: {e.Message}");
-        }
-        finally
-        {
-            try { File.Delete(configPath); } catch { /* уже удалён или занят */ }
-        }
-    }
-
-    /// <summary>
-    /// Куда класть временный файл конфигурации.
-    ///
-    /// В нём лежат пароли, секреты обфускации и ключи Reality — пусть и на доли
-    /// секунды. Общий временный каталог для этого плохо подходит: под SYSTEM это
-    /// каталог Windows, куда могут писать и другие пользователи машины. Поэтому
-    /// сначала пробуем собственный служебный каталог с урезанными правами и только
-    /// потом откатываемся на временный.
-    /// </summary>
-    private static string ResolveCheckDirectory()
-    {
-        try
-        {
-            var dir = Path.Combine(AppPaths.ProgramDataDir, "check");
-            Directory.CreateDirectory(dir);
-
-            // Право создать каталог ещё не означает право писать в него файлы —
-            // проверяем делом.
-            var probe = Path.Combine(dir, $"probe-{Guid.NewGuid():N}.tmp");
-            File.WriteAllText(probe, "");
-            File.Delete(probe);
-            return dir;
-        }
-        catch
-        {
-            var fallback = Path.Combine(Path.GetTempPath(), AppPaths.ProductName + "-check");
-            Directory.CreateDirectory(fallback);
-            return fallback;
-        }
-    }
-
-    private static async Task<Result> RunCheckAsync(string enginePath, string configPath, CancellationToken ct)
-    {
-        using var process = Process.Start(new ProcessStartInfo(enginePath, ["check", "-c", configPath])
-        {
-            RedirectStandardOutput = true,
-            RedirectStandardError = true,
-            UseShellExecute = false,
-            CreateNoWindow = true,
-        });
-
-        if (process is null) return new Result(false, "запустить проверку не удалось");
-
-        // Оба потока читаются одновременно: последовательное чтение может встать
-        // намертво, если второй буфер переполнится.
-        var stdout = process.StandardOutput.ReadToEndAsync(ct);
-        var stderr = process.StandardError.ReadToEndAsync(ct);
-
+        ct.ThrowIfCancellationRequested();
+        using var config = new EngineConfiguration(configJson);
+        using var process = new Process { StartInfo = EngineConfiguration.StartInfo(enginePath, check: true) };
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
         timeout.CancelAfter(TimeSpan.FromSeconds(10));
 
         try
         {
-            await process.WaitForExitAsync(timeout.Token).ConfigureAwait(false);
+            if (!process.Start()) return new Result(false, "запустить проверку не удалось");
+
+            // В сообщении парсера бывает фрагмент исходной конфигурации.
+            // Отводим оба потока сразу, не сохраняя их в памяти и в журнале.
+            var stdout = process.StandardOutput.BaseStream.CopyToAsync(Stream.Null, timeout.Token);
+            var stderr = process.StandardError.BaseStream.CopyToAsync(Stream.Null, timeout.Token);
+            await config.SendAsync(process, timeout.Token).ConfigureAwait(false);
+            await Task.WhenAll(stdout, stderr, process.WaitForExitAsync(timeout.Token))
+                .WaitAsync(timeout.Token).ConfigureAwait(false);
+
+            return process.ExitCode == 0
+                ? new Result(true, null)
+                : new Result(false, $"движок отклонил конфигурацию (код {process.ExitCode})");
         }
-        catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+        catch (OperationCanceledException)
         {
-            try { process.Kill(entireProcessTree: true); } catch { /* уже мёртв */ }
+            EngineConfiguration.Kill(process);
+            ct.ThrowIfCancellationRequested();
             return new Result(false, "проверка не ответила за 10 с");
         }
-
-        var output = string.Join(
-            Environment.NewLine,
-            new[] { await Safe(stdout), await Safe(stderr) }.Where(s => !string.IsNullOrWhiteSpace(s)));
-
-        return new Result(process.ExitCode == 0, string.IsNullOrWhiteSpace(output) ? null : output);
-    }
-
-    private static async Task<string> Safe(Task<string> task)
-    {
-        try { return await task.ConfigureAwait(false) ?? ""; }
-        catch { return ""; }
+        catch (TimeoutException)
+        {
+            // SendAsync уже остановил процесс, не принявший данные.
+            return new Result(false, "движок не принял конфигурацию за 3 с");
+        }
+        catch (Exception e)
+        {
+            EngineConfiguration.Kill(process);
+            return new Result(false, $"проверить конфигурацию не удалось ({e.GetType().Name})");
+        }
     }
 }

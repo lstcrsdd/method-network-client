@@ -9,8 +9,8 @@
 using System.Diagnostics;
 using System.Net;
 using System.Net.Http.Headers;
-using System.Text;
 using Method.Core.Core;
+using Method.Core.Tunnel;
 using Xunit;
 
 namespace Method.Core.Tests;
@@ -49,22 +49,15 @@ public class EngineStartTests
         var secret = Guid.NewGuid().ToString("N");
         var json = SingBoxConfigBuilder.BuildProbeJson(profile, listenPort, secret);
 
-        using var process = Process.Start(new ProcessStartInfo(EngineLocator.Path, ["run", "-c", "stdin"])
-        {
-            RedirectStandardInput = true,
-            StandardInputEncoding = new UTF8Encoding(false),
-            RedirectStandardOutput = true,
-            RedirectStandardError = true,
-            UseShellExecute = false,
-            CreateNoWindow = true,
-        }) ?? throw new InvalidOperationException("движок не запустился");
+        using var config = new EngineConfiguration(json);
+        using var process = Process.Start(EngineConfiguration.StartInfo(EngineLocator.Path))
+            ?? throw new InvalidOperationException("движок не запустился");
 
         try
         {
             var stdout = process.StandardOutput.ReadToEndAsync();
             var stderr = process.StandardError.ReadToEndAsync();
-            await using (var input = process.StandardInput)
-                await input.WriteAsync(json);
+            await config.SendAsync(process);
 
             // Ждём по-простому: если движок жив, потоки вывода не закроются до его
             // смерти, и любое ожидание их чтения на успешном пути — вечное. Именно

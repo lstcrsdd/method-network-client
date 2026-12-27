@@ -9,6 +9,7 @@
 using System.Runtime.Versioning;
 using System.Security.AccessControl;
 using System.Security.Principal;
+using Method.Core;
 
 namespace Method.App.Services;
 
@@ -21,9 +22,6 @@ namespace Method.App.Services;
 /// привилегированная часть от SYSTEM. Значит любой непривилегированный процесс мог
 /// бы подменить этот файл и получить выполнение своего кода от SYSTEM после
 /// ближайшего входа в систему — без запроса прав и без единого следа.</para>
-///
-/// <para>Рядом лежит конфигурация с паролями и ключами. Её точно так же можно было
-/// бы прочитать и подменить, то есть увести весь трафик на чужой сервер.</para>
 ///
 /// <para><b>Как.</b> Наследование снимается, а список прав задаётся целиком заново.
 /// Именно целиком: точечная выдача прав нужным учётным записям оставила бы на месте
@@ -84,29 +82,27 @@ public static class SecureDirectory
     }
 
     /// <summary>
-    /// Закрыть файл от всех, кроме администраторов и SYSTEM. Для конфигурации:
-    /// в ней пароли, ключи Reality и секреты обфускации, и читать её обычному
-    /// пользователю незачем — интерфейс собирает конфигурацию сам и передаёт её
-    /// по каналу, а не через файл.
+    /// Старые версии сохраняли конфигурацию в служебном каталоге. Удаляем
+    /// только их файл с закрытыми правами после успешного Harden, без перехода
+    /// по ссылкам и без поиска конфигураций в других каталогах.
     /// </summary>
-    public static string? RestrictFile(string path)
+    public static string? RemoveLegacyConfig()
     {
         try
         {
-            if (!File.Exists(path)) return "файла нет";
+            var dir = new DirectoryInfo(AppPaths.ProgramDataDir);
+            if (dir.Attributes.HasFlag(FileAttributes.ReparsePoint)) return "служебный каталог — ссылка";
+            var file = new FileInfo(AppPaths.LegacyConfigFile);
+            if (!file.Exists) return null;
+            if (file.Attributes.HasFlag(FileAttributes.ReparsePoint)) return "конфигурация — ссылка";
 
-            var info = new FileInfo(path);
-            var security = new FileSecurity();
-
-            security.SetAccessRuleProtection(isProtected: true, preserveInheritance: false);
-            security.AddAccessRule(new FileSystemAccessRule(
-                Administrators, FileSystemRights.FullControl, AccessControlType.Allow));
-            security.AddAccessRule(new FileSystemAccessRule(
-                LocalSystem, FileSystemRights.FullControl, AccessControlType.Allow));
-
-            info.SetAccessControl(security);
-
-            return VerifyFile(path, [Administrators, LocalSystem]);
+            var acl = file.GetAccessControl();
+            if (!TrustedOwner(dir.GetAccessControl()) || !TrustedOwner(acl) || !acl.AreAccessRulesProtected)
+                return "не подтверждены владелец или права старой конфигурации";
+            var extra = FindExtra(acl.GetAccessRules(true, true, typeof(SecurityIdentifier)), [Administrators, LocalSystem]);
+            if (extra is not null) return extra;
+            file.Delete();
+            return null;
         }
         catch (Exception e)
         {
@@ -123,14 +119,9 @@ public static class SecureDirectory
         return FindExtra(rules, allowed);
     }
 
-    private static string? VerifyFile(string path, SecurityIdentifier[] allowed)
-    {
-        var rules = new FileInfo(path)
-            .GetAccessControl()
-            .GetAccessRules(includeExplicit: true, includeInherited: true, typeof(SecurityIdentifier));
-
-        return FindExtra(rules, allowed);
-    }
+    private static bool TrustedOwner(FileSystemSecurity acl) =>
+        acl.GetOwner(typeof(SecurityIdentifier)) is SecurityIdentifier sid
+        && (sid.Equals(LocalSystem) || sid.Equals(Administrators));
 
     private static string? FindExtra(AuthorizationRuleCollection rules, SecurityIdentifier[] allowed)
     {
