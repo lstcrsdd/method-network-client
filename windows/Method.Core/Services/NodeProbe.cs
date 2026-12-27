@@ -114,7 +114,9 @@ public static class NodeProbe
                 var delay = await api.DelayAsync(SingBoxConfigBuilder.ProxyTag, CheckUrl,
                     (int)RequestTimeout.TotalMilliseconds, ct).ConfigureAwait(false);
                 if (delay is { } ms) best = best is { } prev ? Math.Min(prev, ms) : ms;
-                else if (best is null) break;
+                // Один тайм-аут контрольного сайта ещё не означает, что узел
+                // недоступен. После двух неудач подряд без ответа останавливаемся.
+                else if (i > 0 && best is null) break;
             }
 
             return best is { } found ? NodeProbeResult.Ok(found) : NodeProbeResult.Fail("нет ответа");
