@@ -21,7 +21,7 @@ public final class AppRoutingTest {
 
     private static void check(boolean only, Set<String> packages, String... expected) throws Exception {
         operations.clear();
-        AppRouting.apply(only, packages, "client", builder);
+        new AppRouting(only, packages).apply("client", builder);
         if (!operations.equals(List.of(expected))) throw new AssertionError(operations);
     }
 
@@ -29,6 +29,13 @@ public final class AppRoutingTest {
         check(true, Set.of("browser", "client", "removed"), "allow browser");
         check(false, Set.of("excluded", "client"), "exclude client", "exclude excluded");
         check(false, Set.of(), "exclude client");
+        Set<String> choices = new java.util.HashSet<>(Set.of("browser"));
+        AppRouting active = new AppRouting(true, choices);
+        choices.clear();
+        choices.add("other");
+        operations.clear();
+        active.apply("client", builder);
+        if (!operations.equals(List.of("allow browser"))) throw new AssertionError(operations);
         for (Set<String> invalid : List.of(Set.<String>of(), Set.of("removed"), Set.of("client"))) {
             try {
                 check(true, invalid);

@@ -1,5 +1,7 @@
 package network.method.client;
 
+import android.net.ConnectivityManager;
+import android.net.InetAddresses;
 import android.net.VpnService;
 import android.os.Build;
 import android.os.ParcelFileDescriptor;
@@ -9,10 +11,13 @@ import java.lang.reflect.InvocationHandler;
 import java.lang.reflect.Method;
 import java.lang.reflect.Proxy;
 import java.net.InetAddress;
+import java.net.InetSocketAddress;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Enumeration;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Set;
 
 final class LibboxRunner {
     private static final String TAG = "MethodLibbox";
@@ -35,7 +40,7 @@ final class LibboxRunner {
         }
     }
 
-    void start(String config) throws Exception {
+    void start(org.json.JSONObject config) throws Exception {
         stop();
         setupLibbox();
 
@@ -49,10 +54,13 @@ final class LibboxRunner {
                 new Class[]{handlerClass},
                 new HandlerProxy()
         );
+        AppRouting routing = new AppRules(service).snapshot();
+        boolean checkOwners = routing.split() && Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q;
+        if (checkOwners) TunnelAccess.protect(config);
         Object platform = Proxy.newProxyInstance(
                 platformClass.getClassLoader(),
                 new Class[]{platformClass},
-                new PlatformProxy()
+                new PlatformProxy(routing, checkOwners)
         );
 
         commandServer = libboxClass
@@ -60,7 +68,7 @@ final class LibboxRunner {
                 .invoke(null, handler, platform);
         call(commandServer, "start");
         Object overrideOptions = overrideOptionsClass.getConstructor().newInstance();
-        call(commandServer, "startOrReloadService", config, overrideOptions);
+        call(commandServer, "startOrReloadService", config.toString(), overrideOptions);
         Log.i(TAG, "sing-box service started");
     }
 
@@ -97,11 +105,20 @@ final class LibboxRunner {
     }
 
     private final class PlatformProxy implements InvocationHandler {
+        private final AppRouting routing;
+        private final boolean checkOwners;
+        private volatile TunnelAccess access;
+
+        PlatformProxy(AppRouting routing, boolean checkOwners) {
+            this.routing = routing;
+            this.checkOwners = checkOwners;
+        }
+
         @Override
         public Object invoke(Object proxy, Method method, Object[] args) throws Throwable {
             String name = method.getName();
             if ("openTun".equals(name)) {
-                return openTun(args[0]);
+                return openTun(args[0], this);
             }
             if ("autoDetectInterfaceControl".equals(name) && args != null && args.length > 0) {
                 service.protect(((Number) args[0]).intValue());
@@ -128,42 +145,64 @@ final class LibboxRunner {
             if ("startNeighborMonitor".equals(name) || "closeNeighborMonitor".equals(name)) return null;
             if ("clearDNSCache".equals(name)) return null;
             if ("getInterfaces".equals(name)) return networkInterfaces();
-            if ("findConnectionOwner".equals(name)) return emptyConnectionOwner();
+            if ("findConnectionOwner".equals(name)) {
+                TunnelAccess policy = access;
+                int uid = checkOwners && policy != null ? connectionUid(args) : -1;
+                boolean approved = policy != null && policy.allows(uid);
+                return connectionOwner(uid, approved);
+            }
             if ("lookupUser".equals(name)) return null;
             return defaultValue(method.getReturnType());
         }
     }
 
-    private void applyAppRules(VpnService.Builder builder) throws Exception {
-        new AppRules(service).apply(service.getPackageName(), new AppRouting.Builder() {
-            @Override public boolean allow(String pkg) {
-                try {
-                    builder.addAllowedApplication(pkg);
-                    return true;
-                } catch (android.content.pm.PackageManager.NameNotFoundException missing) {
-                    return false;
-                }
-            }
+    // libbox передаёт числовые адреса сокета. Не разрешаем имена из
+    // обработчика соединения, иначе запрос DNS сам потребует проверки.
+    private int connectionUid(Object[] args) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return -1;
+        try {
+            ConnectivityManager cm = service.getSystemService(ConnectivityManager.class);
+            int uid = cm.getConnectionOwnerUid((Integer) args[0],
+                    new InetSocketAddress(InetAddresses.parseNumericAddress((String) args[1]), (Integer) args[2]),
+                    new InetSocketAddress(InetAddresses.parseNumericAddress((String) args[3]), (Integer) args[4]));
+            if (Build.VERSION.SDK_INT >= 35 && uid >= 0 && android.os.Process.isSdkSandboxUid(uid))
+                return android.os.Process.getAppUidForSdkSandboxUid(uid);
+            return uid;
+        } catch (Exception unavailable) {
+            return -1;
+        }
+    }
 
-            @Override public boolean exclude(String pkg) {
+    private void applyAppRules(VpnService.Builder builder, PlatformProxy session) throws Exception {
+        AppRouting routing = session.routing;
+        Set<Integer> uids = new HashSet<>();
+        routing.apply(service.getPackageName(), new AppRouting.Builder() {
+            @Override public boolean allow(String pkg) { return add(pkg, true); }
+            @Override public boolean exclude(String pkg) { return add(pkg, false); }
+
+            private boolean add(String pkg, boolean allow) {
                 try {
-                    builder.addDisallowedApplication(pkg);
+                    int uid = session.checkOwners ? service.getPackageManager().getPackageUid(pkg, 0) : -1;
+                    if (allow) builder.addAllowedApplication(pkg);
+                    else builder.addDisallowedApplication(pkg);
+                    if (session.checkOwners) uids.add(uid);
                     return true;
                 } catch (android.content.pm.PackageManager.NameNotFoundException missing) {
                     return false;
                 }
             }
         });
+        if (session.checkOwners) session.access = new TunnelAccess(routing.only, uids);
     }
 
-    private int openTun(Object options) throws Exception {
+    private int openTun(Object options, PlatformProxy session) throws Exception {
         if (VpnService.prepare(service) != null) throw new IllegalStateException("missing vpn permission");
 
         VpnService.Builder builder = service.newBuilder();
         builder.setSession("Method Network");
         builder.setMtu(intValue(options, "getMTU", "mtu", 1400));
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) builder.setMetered(false);
-        applyAppRules(builder);
+        applyAppRules(builder, session);
 
         addAddresses(builder, value(options, "getInet4Address", "inet4Address"));
         addAddresses(builder, value(options, "getInet6Address", "inet6Address"));
@@ -544,12 +583,12 @@ final class LibboxRunner {
         });
     }
 
-    private static Object emptyConnectionOwner() throws Exception {
+    private static Object connectionOwner(int uid, boolean approved) throws Exception {
         Object owner = Class.forName("io.nekohasekai.libbox.ConnectionOwner")
                 .getConstructor()
                 .newInstance();
-        call(owner, "setUserId", -1);
-        call(owner, "setUserName", "");
+        call(owner, "setUserId", uid);
+        call(owner, "setUserName", approved ? TunnelAccess.APPROVED : "");
         call(owner, "setProcessPath", "");
         call(owner, "setAndroidPackageNames", stringIterator(Collections.emptyList()));
         return owner;

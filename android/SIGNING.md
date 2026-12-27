@@ -9,7 +9,7 @@
 
 | Выпуск | SHA-256 сертификата |
 |---|---|
-| 1.1.0, 1.1.1 | `2cb01bd16fc43f97ff64ebd18aa45c34544f9f7bdd82ba86c39331b56237d490` |
+| 1.1.0, 1.1.1, 1.1.2 | `2cb01bd16fc43f97ff64ebd18aa45c34544f9f7bdd82ba86c39331b56237d490` |
 | 1.0.0 | `c921a679459205f7e4d64815cec5cab1b7444a41794cfd9518ba849bf4b66a66` |
 
 Для обновлений 1.1.0 используйте тот же ключ и увеличивайте versionCode.
@@ -37,8 +37,8 @@ apksigner запросит пароль в терминале. Не переда
 
 ```sh
 cd dist
-apksigner verify --verbose --print-certs Method-android-1.1.1.apk
-shasum -a 256 Method-android-1.1.1.apk >Method-android-1.1.1.apk.sha256
+apksigner verify --verbose --print-certs Method-android-1.1.2.apk
+shasum -a 256 Method-android-1.1.2.apk >Method-android-1.1.2.apk.sha256
 ```
 
 Сверьте отпечаток сертификата с таблицей выше. В черновик загружаются

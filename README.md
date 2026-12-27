@@ -106,7 +106,7 @@ flowchart TD
 
 | Платформа | Версия в исходниках | Требования |
 |---|---|---|
-| [Android](android/) | 1.1.1 | Android 8+, arm64-v8a |
+| [Android](android/) | 1.1.2 | Android 8+, arm64-v8a |
 | [macOS](macos/) | 1.0.2 | macOS 14+, Apple Silicon |
 | [Windows](windows/) | 1.0.8 | Windows 10 1809 и новее, x64 |
 
