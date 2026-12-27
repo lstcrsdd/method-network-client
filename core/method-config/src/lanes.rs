@@ -251,12 +251,17 @@ fn assemble(
     outbounds.extend(axis_groups);
     outbounds.extend(lane_selectors);
 
+    // В пользовательской политике даже "web" может быть прямым исключением.
+    // DNS и остаток трафика направляем в одну проверенную полосу.
+    let default_lane_tag = policy
+        .map(|p| lane_tag(&p.default_lane))
+        .unwrap_or_else(|| DEFAULT_LANE_TAG.to_owned());
     let config = json!({
         "log": { "level": options.log_level, "timestamp": true },
-        "dns": dns(),
+        "dns": dns(&default_lane_tag),
         "inbounds": [singbox::tun_inbound(options.mtu, &options.tun_stack)],
         "outbounds": outbounds,
-        "route": route(&hosts, policy),
+        "route": route(&hosts, policy, &default_lane_tag),
         "experimental": {
             "clash_api": {
                 "external_controller": options.clash_controller,
@@ -265,7 +270,6 @@ fn assemble(
         },
     });
 
-    let default_lane_tag = lane_tag(policy.map(|p| p.default_lane.as_str()).unwrap_or("web"));
     Plan {
         lanes,
         default_lane_tag,
@@ -277,7 +281,7 @@ fn assemble(
     }
 }
 
-fn dns() -> Value {
+fn dns(default_lane_tag: &str) -> Value {
     json!({
         "servers": [
             // Резолвер внутри туннеля — через ПОЛОСУ, а не через конкретный
@@ -294,9 +298,8 @@ fn dns() -> Value {
             // КАЖДОМ имени, при исправном туннеле и работающем трафике по
             // голому адресу. Со стороны выглядит как «интернета нет», хотя
             // виноват один только резолвер.
-            { "tag": tag::REMOTE_DNS, "type": "tcp", "server": "1.1.1.1", "detour": DEFAULT_LANE_TAG },
-            // Единственный резолвер мимо туннеля, и нужен ровно для одного:
-            // узнать адрес узла до того, как туннель встал.
+            { "tag": tag::REMOTE_DNS, "type": "tcp", "server": "1.1.1.1", "detour": default_lane_tag },
+            // Резолвер для узлов и явно разрешённых прямых соединений.
             { "tag": tag::BOOTSTRAP_DNS, "type": "udp", "server": "77.88.8.8" },
         ],
         "final": tag::REMOTE_DNS,
@@ -304,7 +307,7 @@ fn dns() -> Value {
     })
 }
 
-fn route(hosts: &[String], policy: Option<&LanePolicy>) -> Value {
+fn route(hosts: &[String], policy: Option<&LanePolicy>, final_lane: &str) -> Value {
     let mut rules: Vec<Value> = vec![
         json!({ "action": "sniff" }),
         json!({ "protocol": "dns", "action": "hijack-dns" }),
@@ -339,7 +342,6 @@ fn route(hosts: &[String], policy: Option<&LanePolicy>) -> Value {
         None => rules.push(json!({ "ip_is_private": true, "outbound": DIRECT })),
     }
 
-    let final_lane = lane_tag(policy.map(|p| p.default_lane.as_str()).unwrap_or("web"));
     json!({
         "default_domain_resolver": { "server": tag::REMOTE_DNS },
         "rules": rules,

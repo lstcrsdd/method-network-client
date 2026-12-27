@@ -99,6 +99,7 @@ impl LanePolicy {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ValidationError {
     EmptyLanes,
+    InvalidMatcher,
     DuplicateLane(String),
     DirectWithoutJustification(String),
     DefaultLaneMissing(String),
@@ -113,6 +114,9 @@ impl std::fmt::Display for ValidationError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             ValidationError::EmptyLanes => write!(f, "не объявлено ни одной полосы"),
+            ValidationError::InvalidMatcher => {
+                write!(f, "пустое или неверное условие маршрутизации")
+            }
             ValidationError::DuplicateLane(l) => write!(f, "полоса «{l}» объявлена дважды"),
             ValidationError::DirectWithoutJustification(l) => write!(
                 f,
@@ -186,6 +190,18 @@ impl LanePolicy {
         }
 
         for flow in &self.flows {
+            // Пустая подстрока совпадает с любым доменом. Проверяем каждый
+            // элемент, даже если у того же правила есть и корректные значения.
+            let valid = match &flow.matcher {
+                Match::DomainSuffix(v) | Match::DomainKeyword(v) | Match::ProcessName(v) => {
+                    !v.is_empty() && v.iter().all(|s| !s.trim().is_empty())
+                }
+                Match::Port(v) => !v.is_empty() && !v.contains(&0),
+                Match::IpIsPrivate => true,
+            };
+            if !valid {
+                return Err(ValidationError::InvalidMatcher);
+            }
             if !by_id.contains_key(flow.lane.as_str()) {
                 return Err(ValidationError::UnknownLane {
                     lane: flow.lane.clone(),

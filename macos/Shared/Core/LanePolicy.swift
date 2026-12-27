@@ -108,6 +108,7 @@ public struct LanePolicy: Equatable {
         case defaultLaneAllowsDirect(String)
         case directWithoutJustification(String)
         case emptyLanes
+        case invalidMatcher
         case duplicateLane(String)
         case fallbackToDirectLane(from: String, to: String)
         case fallbackCycle(String)
@@ -115,6 +116,8 @@ public struct LanePolicy: Equatable {
 
         public var errorDescription: String? {
             switch self {
+            case .invalidMatcher:
+                return "Пустое или неверное условие маршрутизации"
             case .unknownLane(let l, let r):
                 return "Правило «\(r)» ссылается на несуществующую полосу «\(l)»"
             case .defaultLaneMissing(let l):
@@ -216,6 +219,16 @@ public struct LanePolicy: Equatable {
         }
 
         for flow in flows {
+            switch flow.match {
+            case .domainSuffix(let items), .domainKeyword(let items), .processName(let items):
+                guard !items.isEmpty, items.allSatisfy({
+                    !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                }) else { throw ValidationError.invalidMatcher }
+            case .port(let ports):
+                guard !ports.isEmpty, ports.allSatisfy({ (1...65535).contains($0) })
+                else { throw ValidationError.invalidMatcher }
+            case .ipIsPrivate: break
+            }
             guard byID[flow.lane] != nil else {
                 throw ValidationError.unknownLane(flow.lane, inRule: describe(flow.match))
             }

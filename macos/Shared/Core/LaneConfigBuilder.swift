@@ -264,12 +264,15 @@ public enum LaneConfigBuilder {
         outbounds.append(contentsOf: axisGroups)
         outbounds.append(contentsOf: laneSelectors)
 
+        // Даже "web" может быть прямым исключением. DNS и остаток трафика
+        // направляем в одну проверенную защищённую полосу.
+        let defaultTag = policy.map { Tag.lane($0.defaultLane) } ?? Tag.defaultLane
         let config: [String: Any] = [
             "log": ["level": options.logLevel, "timestamp": true],
-            "dns": dns(),
+            "dns": dns(defaultTag: defaultTag),
             "inbounds": [SingBoxConfigBuilder.tunInboundJSON(mtu: options.mtu)],
             "outbounds": outbounds,
-            "route": route(hosts: hosts, policy: policy),
+            "route": route(hosts: hosts, policy: policy, finalLane: defaultTag),
             "experimental": [
                 "clash_api": [
                     "external_controller": options.clashController,
@@ -278,25 +281,21 @@ public enum LaneConfigBuilder {
             ],
         ]
 
-        let defaultTag = LaneConfigBuilder.Tag.lane(policy?.defaultLane ?? "web")
         return Plan(lanes: lanes, defaultLaneTag: defaultTag, laneTitles: laneTitles,
                     axes: axisMap, routes: routeMap, hosts: hosts, config: config)
     }
 
     // MARK: - Секции
 
-    private static func dns() -> [String: Any] {
+    private static func dns(defaultTag: String) -> [String: Any] {
         [
             "servers": [
                 // Резолвер внутри туннеля — через ПОЛОСУ, а не через
                 // конкретный маршрут: иначе при смене маршрута DNS остался бы
                 // на старом.
                 ["tag": Tag.remoteDNS, "type": "udp", "server": "1.1.1.1",
-                 "detour": Tag.defaultLane],
-                // Единственный резолвер мимо туннеля, и нужен ровно для
-                // одного: узнать адрес узла до того, как туннель встал.
-                // Ссылается на него только `domain_resolver` у маршрутов —
-                // ни одно правило и ни один `final` сюда не ведут.
+                 "detour": defaultTag],
+                // Резолвер для узлов и явно разрешённых прямых соединений.
                 ["tag": Tag.bootstrapDNS, "type": "udp", "server": "77.88.8.8"],
             ],
             "final": Tag.remoteDNS,
@@ -304,7 +303,7 @@ public enum LaneConfigBuilder {
         ]
     }
 
-    private static func route(hosts: [String], policy: LanePolicy?) -> [String: Any] {
+    private static func route(hosts: [String], policy: LanePolicy?, finalLane: String) -> [String: Any] {
         var rules: [[String: Any]] = [
             ["action": "sniff"],
             ["protocol": "dns", "action": "hijack-dns"],
@@ -329,7 +328,6 @@ public enum LaneConfigBuilder {
             rules.append(["ip_is_private": true, "outbound": Tag.direct])
         }
 
-        let finalLane = policy.map { Tag.lane($0.defaultLane) } ?? Tag.defaultLane
         return [
             "default_domain_resolver": ["server": Tag.remoteDNS],
             "rules": rules,

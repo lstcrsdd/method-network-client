@@ -69,7 +69,7 @@ public sealed record RouteRule
     public required string Value { get; init; }
 
     [JsonPropertyName("aim")]
-    public RouteAim Aim { get; init; } = RouteAim.Direct;
+    public RouteAim Aim { get; init; } = RouteAim.Tunnel;
 
     /// <summary>
     /// Узел своей полосы: заполнен только у правил с <see cref="RouteAim.Node"/>.
