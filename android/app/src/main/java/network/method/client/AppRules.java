@@ -44,10 +44,26 @@ final class AppRules {
         prefs = context.getSharedPreferences(FILE, Context.MODE_PRIVATE);
     }
 
+    private JSONObject read() throws Exception {
+        String raw = prefs.getString(KEY, "");
+        if (!raw.isEmpty()) return new JSONObject(Secrets.open(raw));
+        return new JSONObject().put("mode", MODE_EXCEPT).put("packages", new JSONArray());
+    }
+
+    void apply(String self, AppRouting.Builder builder) throws Exception {
+        JSONObject snapshot = read();
+        String mode = snapshot.getString("mode");
+        if (!MODE_ONLY.equals(mode) && !MODE_EXCEPT.equals(mode))
+            throw new IllegalStateException("неизвестный режим приложений");
+        JSONArray array = snapshot.getJSONArray("packages");
+        Set<String> selected = new LinkedHashSet<>();
+        for (int i = 0; i < array.length(); ++i) selected.add(array.getString(i));
+        AppRouting.apply(MODE_ONLY.equals(mode), selected, self, builder);
+    }
+
     private JSONObject load() {
         try {
-            String raw = prefs.getString(KEY, "");
-            if (!raw.isEmpty()) return new JSONObject(Secrets.open(raw));
+            return read();
         } catch (Throwable t) {
             Log.e(TAG, "правила приложений не читаются, берём заводские: " + t);
         }
@@ -117,7 +133,7 @@ final class AppRules {
         }
     }
 
-    /** Есть ли вообще что применять. Пустой список в любом режиме — не правило. */
+    /** В режиме «только выбранные» пустой список не разрешает запуск. */
     boolean isEmpty() {
         return packages().isEmpty();
     }
@@ -130,7 +146,9 @@ final class AppRules {
      */
     String summary() {
         int n = packages().size();
-        if (n == 0) return "Все приложения идут через туннель.";
+        if (n == 0) return MODE_ONLY.equals(mode())
+                ? "Чтобы подключиться, выберите хотя бы одно приложение."
+                : "Все приложения идут через туннель.";
         String apps = n + " " + plural(n, "приложение", "приложения", "приложений");
         if (MODE_ONLY.equals(mode())) {
             return "Через туннель идёт только " + apps

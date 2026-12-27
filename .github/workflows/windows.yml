@@ -1,0 +1,42 @@
+name: Windows
+on:
+  push:
+    branches: ['update/**']
+    paths:
+      - 'windows/**'
+      - 'core/**'
+      - '.github/workflows/windows.yml'
+  pull_request:
+    paths:
+      - 'windows/**'
+      - 'core/**'
+      - '.github/workflows/windows.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-2022
+    timeout-minutes: 25
+    defaults:
+      run:
+        shell: pwsh
+        working-directory: windows
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '8.0.x'
+      - run: ./Scripts/bootstrap.ps1
+      - run: ../core/Scripts/build-windows.ps1
+      - run: dotnet test Method.Core.Tests -c Release
+      - run: ./Scripts/build-installer.ps1
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Method-Windows-x64
+          path: windows/Installer/Output/Method-Setup-*.exe
+          if-no-files-found: error

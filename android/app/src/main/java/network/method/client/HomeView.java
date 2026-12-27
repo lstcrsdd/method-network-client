@@ -185,9 +185,12 @@ final class HomeView extends LinearLayout {
 
     /** Состояние туннеля: {@link MethodVpnService} STATUS_*. */
     void setState(int status) {
+        boolean verified = MethodVpnService.activePathVerified();
         int orbState;
         switch (status) {
-            case MethodVpnService.STATUS_CONNECTED: orbState = ConnectOrbView.CONNECTED; break;
+            case MethodVpnService.STATUS_CONNECTED:
+                orbState = verified ? ConnectOrbView.CONNECTED : ConnectOrbView.CONNECTING;
+                break;
             case MethodVpnService.STATUS_CONNECTING: orbState = ConnectOrbView.CONNECTING; break;
             default: orbState = ConnectOrbView.DISCONNECTED;
         }
@@ -198,8 +201,9 @@ final class HomeView extends LinearLayout {
         // ответ экрана человек не должен.
         switch (status) {
             case MethodVpnService.STATUS_CONNECTED:
-                state.setText("Защищено");
-                state.setTextColor(Ui.ACCENT);
+                state.setText(verified ? "Защищено" : MethodVpnService.totalAxes == 0
+                        ? "Проверяем путь…" : "Нет ответа от узла");
+                state.setTextColor(verified ? Ui.ACCENT : Ui.WARN);
                 break;
             case MethodVpnService.STATUS_CONNECTING:
                 state.setText("Подключаем…");

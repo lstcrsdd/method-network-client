@@ -10,6 +10,8 @@
 
 [Русский](README.md) · **English**
 
+[Downloads](https://github.com/lstcrsdd/method-network-client/releases) · [Build](BUILDING.md) · [Report a bug](https://github.com/lstcrsdd/method-network-client/issues/new/choose)
+
 </div>
 
 ---
@@ -103,24 +105,23 @@ That is why failover is invisible: it is a rebinding, not a reconnect.
 
 ## Status
 
-This repository has just been opened. Honestly: **there is no working code here
-yet** — the client is being moved over from private development, and the
-orchestrator engine is being designed.
-
-| Platform | Client | Orchestrator |
+| Platform | Version in source | Target |
 |---|---|---|
-| macOS | moving in | in progress |
-| Android | moving in | after macOS |
-| Windows 10/11 | moving in | after Android |
-| iOS | planned | — |
+| [Android](android/) | 1.1.0 | Android 8+, arm64-v8a |
+| [macOS](macos/) | 1.0.1 | macOS 14+, Apple Silicon |
+| [Windows](windows/) | 1.0.7 | Windows 10 1809 or later, x64 |
 
-Commits and issues are the best way to follow along.
+**Android 1.1.0 uses a new signing key.** Save your subscription links and settings before uninstalling 1.0.0. [Installation notes](android/RELEASE-NOTES.md).
+
+Source versions may be ahead of the published builds. Choose the release for
+your platform and import a server link or subscription. Keep those links,
+credentials and server addresses out of public issues.
 
 ## Building
 
-Instructions will arrive with the code. Building requires the
-[sing-box](https://github.com/SagerNet/sing-box) core, which is **not part of**
-this repository and is fetched separately (see the licence section).
+See [build and test instructions](BUILDING.md) for all three platforms.
+The shared Rust code lives in [core](core/). Each client needs a separate
+[sing-box](https://github.com/SagerNet/sing-box) binary or Android library.
 
 ## Copyright
 

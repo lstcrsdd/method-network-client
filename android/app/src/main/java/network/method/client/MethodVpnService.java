@@ -13,16 +13,10 @@ import android.net.VpnService;
 import android.os.Build;
 import android.os.Handler;
 import android.os.Looper;
-import android.os.ParcelFileDescriptor;
 import android.os.PowerManager;
 import android.os.SystemClock;
 import android.util.Log;
 
-import java.io.IOException;
-import java.util.ArrayList;
-import java.util.HashMap;
-import java.util.List;
-import java.util.Map;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
@@ -51,6 +45,12 @@ public final class MethodVpnService extends VpnService {
     static volatile String currentPath;
     static volatile int aliveAxes;
     static volatile int totalAxes;
+    private static volatile long lastProbeAt;
+    private static volatile boolean lastProbeOk;
+
+    static boolean activePathVerified() {
+        return lastProbeOk && SystemClock.elapsedRealtime() - lastProbeAt < 20_000;
+    }
     static volatile String lastReason;
     static volatile long lastReasonAt;
 
@@ -69,52 +69,51 @@ public final class MethodVpnService extends VpnService {
     /** Сколько раз подряд считаем «не провалидирован», прежде чем дёргать переподключение —
      * системная валидация VPN-сети иногда просто медленная, не признак реальной проблемы. */
     private static final int UNHEALTHY_CHECKS_BEFORE_RECONNECT = 3;
-    private static final int MAX_SAME_SERVER_RETRIES = 2;
-    private static final long FAILOVER_COOLDOWN_MS = 90_000;
-    private static final int MAX_FAILOVER_CANDIDATES = 6;
-
-    private ParcelFileDescriptor vpnInterface;
+    private volatile int latestCommand;
+    private volatile boolean destroyed;
+    private volatile int activeCommand;
     private LibboxRunner libboxRunner;
     private PowerManager.WakeLock wakeLock;
     private ConnectivityManager connectivityManager;
-    private ConnectivityManager.NetworkCallback defaultNetworkCallback;
-    private ConnectivityManager.NetworkCallback vpnNetworkCallback;
+    private volatile ConnectivityManager.NetworkCallback defaultNetworkCallback;
+    private volatile ConnectivityManager.NetworkCallback vpnNetworkCallback;
     private final ExecutorService worker = Executors.newSingleThreadExecutor();
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
+    private final Runnable retryNetworkChange = () -> triggerReconnect("повторная смена сети");
     private final Runnable healthCheckTick = this::checkHealth;
 
     private final Object lock = new Object();
-    private String activeServerId;
-    private String activeServerName;
-    private boolean hasNetwork = true;
-    private boolean vpnValidated = true;
-    private int unhealthyChecks = 0;
-    private int sameServerRetries = 0;
-    private volatile boolean reconnecting = false;
-    private long lastReconnectAt = 0;
-    private final Map<String, Long> failoverCooldownUntil = new HashMap<>();
-    private Network vpnNetwork;
+    private volatile boolean hasNetwork = true;
+    private volatile boolean vpnValidated = true;
+    private volatile int unhealthyChecks;
+    private volatile long lastReconnectAt;
+    private volatile Network vpnNetwork;
 
     @Override
     public int onStartCommand(Intent intent, int flags, int startId) {
+        latestCommand = startId;
         String action = intent != null ? intent.getAction() : null;
         if (ACTION_STOP.equals(action)) {
-            worker.execute(() -> { synchronized (lock) { fullStopLocked(); } });
+            worker.execute(() -> {
+                synchronized (lock) {
+                    if (startId != latestCommand || destroyed) return;
+                    fullStopLocked();
+                    stopSelfResult(startId);
+                }
+            });
             return START_NOT_STICKY;
         }
 
         String serverName = intent != null ? intent.getStringExtra(EXTRA_NAME) : "Method Network";
         String protocol = intent != null ? intent.getStringExtra(EXTRA_PROTOCOL) : "VPN";
-        String serverId = intent != null ? intent.getStringExtra(EXTRA_SERVER_ID) : null;
         setStatus(STATUS_CONNECTING);
         startForeground(NOTIFICATION_ID, notification(serverName, protocol));
         worker.execute(() -> {
             synchronized (lock) {
-                activeServerId = serverId;
-                activeServerName = serverName;
-                sameServerRetries = 0;
-                acquireWakeLockLocked();
-                startSingBoxLocked(serverId, serverName);
+                if (startId != latestCommand || destroyed) return;
+                activeCommand = startId;
+                lastReconnectAt = 0;
+                startSingBoxLocked();
             }
         });
         return START_STICKY;
@@ -122,6 +121,7 @@ public final class MethodVpnService extends VpnService {
 
     @Override
     public void onDestroy() {
+        destroyed = true;
         synchronized (lock) { fullStopLocked(); }
         worker.shutdown();
         super.onDestroy();
@@ -133,35 +133,36 @@ public final class MethodVpnService extends VpnService {
 
     // ───────────── запуск/остановка sing-box ─────────────
 
-    private void startSingBoxLocked(String serverId, String serverName) {
+    private void startSingBoxLocked() {
         stopVpnLocked();
         try {
+            acquireWakeLockLocked();
             if (libboxRunner == null) libboxRunner = new LibboxRunner(this);
             if (!libboxRunner.available()) {
                 throw new IllegalStateException("libbox runtime не найден в APK");
             }
-            String config = buildLaneConfigLocked();
+            ApiSecret session = new ApiSecret();
+            String config = buildLaneConfigLocked(session);
             libboxRunner.start(config);
-            onTunnelUpLocked();
+            if (destroyed || activeCommand != latestCommand) {
+                stopVpnLocked();
+                return;
+            }
+            onTunnelUpLocked(session);
         } catch (Throwable error) {
-            appendLog("start error: " + error);
-            // Раньше здесь поднимался запасной интерфейс 10.88.0.2/32 без единого
-            // маршрута, и сразу выставлялся статус «Подключено». Замысел был
-            // безобидный — «не ломать интернет», — но следствие обратное:
-            // пользователь видел «Защищено», а трафик шёл мимо туннеля с реальным
-            // адресом. Молчаливый отказ, выданный за успех, опаснее честной ошибки:
-            // человек в этот момент считает себя защищённым и ведёт себя
-            // соответственно.
-            //
-            // Теперь при любой ошибке запуска ядра туннель не создаётся вовсе,
-            // а статус становится ошибочным. Интернет при этом остаётся рабочим:
-            // мы просто ничего не перехватываем.
+            appendLog("start error: " + error.getClass().getSimpleName());
             stopVpnLocked();
-            setStatus(STATUS_ERROR);
+            releaseWakeLockLocked();
+            if (!destroyed && activeCommand == latestCommand) {
+                setStatus(STATUS_ERROR);
+                stopSelfResult(activeCommand);
+            }
         }
     }
 
     /** Управляющий контур. Живёт ровно столько же, сколько туннель. */
+    private volatile ApiSecret activeSession;
+    private PreferredRoutes preferred;
     private LaneOrchestrator orchestrator;
 
     /** Счётчик скорости. Тоже живёт ровно столько же, сколько туннель. */
@@ -174,28 +175,35 @@ public final class MethodVpnService extends VpnService {
     public static volatile long downBps;
     public static volatile long upBps;
 
-    private void startOrchestratorLocked() {
+    private void startOrchestratorLocked(ApiSecret session) {
         stopOrchestratorLocked();
         try {
-            ClashApi api = new ClashApi("127.0.0.1:9090", ApiSecret.get(this));
-            orchestrator = new LaneOrchestrator(this, api, new LaneOrchestrator.Listener() {
+            activeSession = session;
+            ClashApi api = new ClashApi(session.controller, session.secret);
+            orchestrator = new LaneOrchestrator(this, api, preferred, new LaneOrchestrator.Listener() {
                 @Override public void onDecision(String text) {
+                    if (session != activeSession) return;
                     appendLog(text);
                     lastReason = text;
                     lastReasonAt = System.currentTimeMillis();
                 }
-                @Override public void onPaths(String path, int alive, int total) {
+                @Override public void onPaths(String path, int alive, int total, boolean currentOk) {
+                    if (session != activeSession) return;
                     currentPath = path;
                     aliveAxes = alive;
                     totalAxes = total;
+                    lastProbeAt = SystemClock.elapsedRealtime();
+                    lastProbeOk = currentOk;
                 }
                 @Override public void onNode(String routeTag) {
+                    if (session != activeSession) return;
                     currentNode = routeTag == null ? null : routeTitles.get(routeTag);
                 }
             });
             orchestrator.start();
 
             traffic = new TrafficMeter((down, up) -> {
+                if (session != activeSession) return;
                 downBps = down;
                 upBps = up;
             });
@@ -209,6 +217,10 @@ public final class MethodVpnService extends VpnService {
     }
 
     private void stopOrchestratorLocked() {
+        activeSession = null;
+        lastProbeOk = false;
+        lastReason = null;
+        lastReasonAt = 0;
         currentPath = null;
         currentNode = null;
         aliveAxes = 0;
@@ -225,30 +237,26 @@ public final class MethodVpnService extends VpnService {
         }
     }
 
-    private void onTunnelUpLocked() {
-        setStatus(STATUS_CONNECTED);
-        startOrchestratorLocked();
+    private void onTunnelUpLocked(ApiSecret session) {
+        startOrchestratorLocked(session);
         unhealthyChecks = 0;
         registerNetworkCallbacksLocked();
+        setStatus(STATUS_CONNECTED);
         scheduleHealthCheck();
     }
 
     private void stopVpnLocked() {
+        unregisterNetworkCallbacksLocked();
+        mainHandler.removeCallbacks(retryNetworkChange);
+        mainHandler.removeCallbacks(healthCheckTick);
         stopOrchestratorLocked();
         if (libboxRunner != null) libboxRunner.stop();
-        if (vpnInterface != null) {
-            try { vpnInterface.close(); } catch (IOException ignored) { }
-            vpnInterface = null;
-        }
     }
 
     private void fullStopLocked() {
-        unregisterNetworkCallbacksLocked();
-        mainHandler.removeCallbacks(healthCheckTick);
         stopVpnLocked();
         releaseWakeLockLocked();
-        setStatus(STATUS_DISCONNECTED);
-        stopSelf();
+        if (status != STATUS_ERROR) setStatus(STATUS_DISCONNECTED);
     }
 
     // ───────────── WakeLock — без него туннель не переживает глубокий сон ─────────────
@@ -279,16 +287,18 @@ public final class MethodVpnService extends VpnService {
         hasNetwork = true;
         defaultNetworkCallback = new ConnectivityManager.NetworkCallback() {
             @Override public void onLost(Network network) {
+                if (this != defaultNetworkCallback) return;
                 hasNetwork = false;
             }
             @Override public void onAvailable(Network network) {
+                if (this != defaultNetworkCallback) return;
                 boolean wasLost = !hasNetwork;
                 hasNetwork = true;
                 if (wasLost) triggerReconnect("сеть восстановлена после потери");
             }
         };
         try {
-            connectivityManager.registerDefaultNetworkCallback(defaultNetworkCallback);
+            connectivityManager.registerDefaultNetworkCallback(defaultNetworkCallback, mainHandler);
         } catch (Throwable e) {
             appendLog("registerDefaultNetworkCallback failed: " + e);
         }
@@ -297,11 +307,12 @@ public final class MethodVpnService extends VpnService {
         unhealthyChecks = 0;
         vpnNetworkCallback = new ConnectivityManager.NetworkCallback() {
             @Override public void onCapabilitiesChanged(Network network, NetworkCapabilities caps) {
+                if (this != vpnNetworkCallback) return;
                 vpnNetwork = network;
                 vpnValidated = caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED);
             }
             @Override public void onLost(Network network) {
-                if (network.equals(vpnNetwork)) triggerReconnect("VPN-сеть пропала");
+                if (this == vpnNetworkCallback && network.equals(vpnNetwork)) triggerReconnect("VPN-сеть пропала");
             }
         };
         try {
@@ -309,7 +320,7 @@ public final class MethodVpnService extends VpnService {
                     .addTransportType(NetworkCapabilities.TRANSPORT_VPN)
                     .removeCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
                     .build();
-            connectivityManager.registerNetworkCallback(request, vpnNetworkCallback);
+            connectivityManager.registerNetworkCallback(request, vpnNetworkCallback, mainHandler);
         } catch (Throwable e) {
             appendLog("registerNetworkCallback(VPN) failed: " + e);
         }
@@ -351,47 +362,30 @@ public final class MethodVpnService extends VpnService {
 
     // ───────────── переподключение / авто-переключение сервера ─────────────
 
+    // Все события сети и таймер приходят на mainHandler. Старое событие
+    // не должно поднять VPN после «Отключить» или перезапустить новую сессию.
     private void triggerReconnect(String reason) {
-        if (reconnecting) return;
+        if (destroyed || status != STATUS_CONNECTED || activeCommand != latestCommand) return;
+        int command = latestCommand;
         long now = SystemClock.elapsedRealtime();
-        if (now - lastReconnectAt < MIN_RECONNECT_INTERVAL_MS) return;
+        if (lastReconnectAt != 0 && now - lastReconnectAt < MIN_RECONNECT_INTERVAL_MS) {
+            mainHandler.removeCallbacks(retryNetworkChange);
+            mainHandler.postDelayed(retryNetworkChange, MIN_RECONNECT_INTERVAL_MS - (now - lastReconnectAt));
+            return;
+        }
         lastReconnectAt = now;
-        reconnecting = true;
-        appendLog("reconnect: " + reason);
         setStatus(STATUS_CONNECTING);
         worker.execute(() -> {
-            try {
-                synchronized (lock) { performReconnectLocked(); }
-            } finally {
-                reconnecting = false;
+            synchronized (lock) {
+                if (destroyed || command != latestCommand || command != activeCommand) return;
+                appendLog("reconnect: " + reason);
+                startSingBoxLocked();
             }
         });
     }
 
-    private void performReconnectLocked() {
-        sameServerRetries++;
-        if (sameServerRetries > MAX_SAME_SERVER_RETRIES) {
-            // Перебирать серверы здесь БОЛЬШЕ НЕ НАДО, и это не упрощение.
-            // Живого внутри оси держит само ядро группой urltest, а выбор
-            // ОСИ обхода принадлежит движку этажом выше. Служба, которая
-            // сама тасует серверы, спорила бы с обоими: три сервера на одной
-            // оси убивает одна и та же причина, и перебор между ними при
-            // блокировке не даёт ничего.
-            appendLog("ядро не поднимается " + sameServerRetries + " раз подряд — сдаёмся честно");
-            setStatus(STATUS_ERROR);
-            return;
-        }
-        startSingBoxLocked(activeServerId, activeServerName);
-    }
-
-    /**
-     * Конфиг для ядра — из ОБЩЕГО СЛОЯ на Rust.
-     *
-     * Тот же код собирает конфиг на macOS и Windows. Здесь не должно быть ни
-     * строчки собственной сборки: именно из-за трёх отдельных реализаций у
-     * Windows до сих пор нет Trojan и Shadowsocks — двух осей обхода из пяти.
-     */
-    private String buildLaneConfigLocked() throws Exception {
+    /** Базовый план из Rust. Проверяем локальный API перед передачей в libbox. */
+    private String buildLaneConfigLocked(ApiSecret session) throws Exception {
         if (!MethodCore.isAvailable()) {
             throw new IllegalStateException("общий слой недоступен: библиотека не загрузилась");
         }
@@ -399,12 +393,8 @@ public final class MethodVpnService extends VpnService {
         if (store.profileCount() == 0) {
             throw new IllegalStateException("серверов нет: добавьте ссылку или подписку");
         }
-        String profiles = store.connectionProfilesJson();
-        // Секрет локального API — случайный на установку. Раньше в клиентах
-        // стояла вкомпилированная строка, одинаковая у всех: право переключать
-        // маршруты и видеть список соединений было у любого приложения,
-        // прочитавшего наш открытый код.
-        String secret = ApiSecret.get(this);
+        String selected = store.selectedProfileKey();
+        String profiles = store.connectionProfilesJson(selected);
         // Стек TUN назначает КЛИЕНТ, а не общий слой: разница платформенная.
         // `system` разбирает пакеты средствами ядра ОС и быстрее, но требует
         // системных прав — на macOS их даёт привилегированный демон. На Android
@@ -415,7 +405,10 @@ public final class MethodVpnService extends VpnService {
         // рисует «Защищено», UDP частично ходит и DNS-запросы видны в журнале,
         // а TCP не доходит до ядра ВОВСЕ — ни строки о соединении. Читается как
         // «узлы не отвечают». Стоило часа поисков на живом телефоне 2026-08-24.
-        String options = "{\"clashSecret\":\"" + secret + "\",\"tunStack\":\"gvisor\"}";
+        String options = new org.json.JSONObject()
+                .put("clashSecret", session.secret)
+                .put("clashController", session.controller)
+                .put("tunStack", "gvisor").toString();
         // Политику берём пользовательскую: без неё сценарии человека просто не
         // доедут до ядра, а он будет видеть их в списке и считать, что они
         // работают.
@@ -424,10 +417,15 @@ public final class MethodVpnService extends VpnService {
         org.json.JSONObject planJson = new org.json.JSONObject(plan);
         rememberRoutes(planJson.optJSONObject("routes"));
         org.json.JSONObject config = planJson.getJSONObject("config");
-        // Пишем в журнал ровно то, чем ядро будет разбирать пакеты. Секретов
-        // здесь нет — только описание туннеля. Неверный стек не проявляется как
-        // ошибка: туннель встаёт, UDP частично ходит, а TCP не доходит вовсе.
-        Log.i(TAG, "туннель: " + config.getJSONArray("inbounds").getJSONObject(0));
+        preferred = new PreferredRoutes();
+        preferred.configure(config.getJSONArray("outbounds"), !selected.isEmpty());
+        org.json.JSONArray inputs = config.getJSONArray("inbounds");
+        org.json.JSONObject api = config.getJSONObject("experimental").getJSONObject("clash_api");
+        if (inputs.length() != 1 || !"tun".equals(inputs.getJSONObject(0).getString("type"))
+                || !session.controller.equals(api.getString("external_controller"))
+                || !session.secret.equals(api.getString("secret"))) {
+            throw new IllegalStateException("неверная конфигурация локального API");
+        }
         return config.toString();
     }
 
@@ -455,21 +453,16 @@ public final class MethodVpnService extends VpnService {
         routeTitles = out;
     }
 
-    private void updateNotification(String serverName, String protocol) {
-        NotificationManager manager = getSystemService(NotificationManager.class);
-        if (manager != null) manager.notify(NOTIFICATION_ID, notification(serverName, protocol));
-    }
-
-    private void appendLog(String line) {
+    private synchronized void appendLog(String line) {
         Log.i(TAG, line);
         try {
             java.io.File dir = new java.io.File(getFilesDir(), "logs");
-            //noinspection ResultOfMethodCallIgnored
             dir.mkdirs();
-            java.io.FileWriter writer = new java.io.FileWriter(new java.io.File(dir, "method-vpn.log"), true);
-            writer.write(System.currentTimeMillis() + " " + line + "\n");
-            writer.close();
-        } catch (Throwable ignored) {
+            java.io.File log = new java.io.File(dir, "method-vpn.log");
+            try (java.io.FileWriter writer = new java.io.FileWriter(log, log.length() < 512 * 1024)) {
+                writer.write(System.currentTimeMillis() + " " + line + "\n");
+            }
+        } catch (java.io.IOException ignored) {
         }
     }
 

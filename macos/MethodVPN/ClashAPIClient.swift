@@ -21,7 +21,7 @@ enum ClashAPIClient {
     ) async -> Bool {
         guard let request = request(path: "/version", controller: controller, secret: secret, timeout: 2) else { return false }
         do {
-            let (_, response) = try await URLSession.shared.data(for: request)
+            let (_, response) = try await LocalAPITransport.session.data(for: request)
             return (response as? HTTPURLResponse)?.statusCode == 200
         } catch {
             return false
@@ -40,7 +40,7 @@ enum ClashAPIClient {
             let uploadTotal: Int64
         }
         do {
-            let (data, response) = try await URLSession.shared.data(for: request)
+            let (data, response) = try await LocalAPITransport.session.data(for: request)
             guard (response as? HTTPURLResponse)?.statusCode == 200 else { return nil }
             let decoded = try JSONDecoder().decode(Response.self, from: data)
             return TrafficSnapshot(uploadTotal: decoded.uploadTotal, downloadTotal: decoded.downloadTotal)

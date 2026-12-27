@@ -2,7 +2,7 @@
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")" && pwd)"
 SDK="${ANDROID_HOME:-$HOME/Library/Android/sdk}"
-JBR="/Applications/Android Studio.app/Contents/jbr/Contents/Home"
+JBR="${JAVA_HOME:-/Applications/Android Studio.app/Contents/jbr/Contents/Home}"
 JAVA="$JBR/bin/java"
 JAVAC="$JBR/bin/javac"
 KEYTOOL="$JBR/bin/keytool"
@@ -20,30 +20,28 @@ done
 # Версия в одном месте. Раньше она была вписана в середину вызова aapt2, и
 # поднять её перед релизом означало вспомнить, где именно она зарыта.
 #
-# versionCode — целое, которое Android сравнивает при обновлении: меньше или
-# равно установленному, и обновление не поставится. versionName видит человек.
-VERSION_CODE="${METHOD_VERSION_CODE:-11}"
-VERSION_NAME="${METHOD_VERSION_NAME:-1.0.1}"
+# versionCode — целое, которое Android сравнивает при обновлении: меньше
+# установленного, и обновление не поставится. versionName видит человек.
+VERSION_CODE="${METHOD_VERSION_CODE:-13}"
+VERSION_NAME="${METHOD_VERSION_NAME:-1.1.0}"
 
-SRCROOT="/tmp/method-client-android-src"
-rm -rf "$SRCROOT"
-mkdir -p "$SRCROOT"
-cp -R "$ROOT/app/src/main/." "$SRCROOT/"
-
-APP="$SRCROOT"
-BUILD="/tmp/method-client-android-build"
+BUILD="$(mktemp -d "${TMPDIR:-/tmp}/method-android.XXXXXXXX")"
+trap 'rm -rf "$BUILD"' EXIT
+APP="$ROOT/app/src/main"
 OUT="$ROOT/dist"
-rm -rf "$BUILD" "$OUT"
 mkdir -p "$BUILD/compiled" "$BUILD/gen" "$BUILD/classes" "$BUILD/dex" "$OUT"
 
-AAR="$ROOT/../app/libs/libbox.aar"
+AAR="$ROOT/app/libs/libbox.aar"
 AAR_DIR="$BUILD/libbox-aar"
 LIBBOX_JAR=""
 if [ -f "$AAR" ]; then
-  echo "0/6 extract libbox AAR"
   mkdir -p "$AAR_DIR"
   unzip -q "$AAR" -d "$AAR_DIR"
   LIBBOX_JAR="$AAR_DIR/classes.jar"
+  [ -s "$LIBBOX_JAR" ] || { echo "В AAR нет classes.jar" >&2; exit 1; }
+else
+  echo "Нужен $AAR (см. BUILDING.md)" >&2
+  exit 1
 fi
 
 echo "1/6 aapt2 compile"
@@ -64,7 +62,7 @@ echo "2/6 aapt2 link"
   -o "$BUILD/unsigned.apk"
 
 echo "3/6 javac"
-find "$APP/java" "$BUILD/gen" -name '*.java' > "$BUILD/sources.txt"
+find "$APP/java" "$BUILD/gen" -name '*.java' | sed 's/^/"/;s/$/"/' > "$BUILD/sources.txt"
 JAVAC_CP="$PLATFORM"
 if [ -f "$LIBBOX_JAR" ]; then JAVAC_CP="$JAVAC_CP:$LIBBOX_JAR"; fi
 "$JAVAC" -encoding UTF-8 -source 17 -target 17 -classpath "$JAVAC_CP" -d "$BUILD/classes" @"$BUILD/sources.txt"
@@ -79,51 +77,44 @@ if [ -f "$LIBBOX_JAR" ]; then
   mkdir -p "$BUILD/libbox-dex"
   "$BT/d8" --min-api 26 --classpath "$PLATFORM" --output "$BUILD/libbox-dex" "$LIBBOX_JAR"
   cp "$BUILD/libbox-dex/classes.dex" "$BUILD/classes2.dex"
-  (cd "$BUILD" && zip -q "$BUILD/unsigned.apk" classes2.dex)
 fi
+(cd "$BUILD" && zip -q "$BUILD/unsigned.apk" classes2.dex)
 
-if [ -d "$AAR_DIR/jni" ]; then
-  echo "4.6/6 embed libbox native libs"
-  mkdir -p "$BUILD/native/lib"
-  ABIS="${METHOD_ANDROID_ABIS:-arm64-v8a}"
-  for abi in $ABIS; do
-    if [ -f "$AAR_DIR/jni/$abi/libbox.so" ]; then
-      mkdir -p "$BUILD/native/lib/$abi"
-      cp "$AAR_DIR/jni/$abi/libbox.so" "$BUILD/native/lib/$abi/libbox.so"
-    fi
-    # Мост к общему слою на Rust: разбор ссылок и сборка конфига — одна
-    # реализация на все клиенты. Собирается Core/Scripts/build-android.sh.
-    case "$abi" in
-      arm64-v8a)   RUST_SO="$ROOT/../../Core/target/aarch64-linux-android/release/libmethod_android.so" ;;
-      armeabi-v7a) RUST_SO="$ROOT/../../Core/target/armv7-linux-androideabi/release/libmethod_android.so" ;;
-      x86_64)      RUST_SO="$ROOT/../../Core/target/x86_64-linux-android/release/libmethod_android.so" ;;
-      *)           RUST_SO="" ;;
-    esac
-    if [ -n "$RUST_SO" ] && [ -f "$RUST_SO" ]; then
-      mkdir -p "$BUILD/native/lib/$abi"
-      cp "$RUST_SO" "$BUILD/native/lib/$abi/libmethod_android.so"
-    else
-      echo "      внимание: нет моста для $abi — собери Core/Scripts/build-android.sh"
-    fi
-  done
-  (cd "$BUILD/native" && find lib -type f -name '*.so' -print | zip -q -@ "$BUILD/unsigned.apk")
-elif [ -d "$APP/lib" ]; then
-  echo "4.6/6 embed native libs"
-  (cd "$APP" && find lib -type f -name '*.so' -print | zip -q -@ "$BUILD/unsigned.apk")
-fi
+echo "4.6/6 embed native libs"
+ABIS="${METHOD_ANDROID_ABIS:-arm64-v8a}"
+for abi in $ABIS; do
+  case "$abi" in
+    arm64-v8a|armeabi-v7a|x86_64) ;;
+    *) echo "Неизвестный ABI: $abi" >&2; exit 1 ;;
+  esac
+  RUST_SO="$ROOT/../core/build/android/$abi/libmethod_android.so"
+  BOX_SO="$AAR_DIR/jni/$abi/libbox.so"
+  [ -s "$RUST_SO" ] && [ -s "$BOX_SO" ] || {
+    echo "Для $abi необходимы libbox.so и libmethod_android.so" >&2
+    exit 1
+  }
+  mkdir -p "$BUILD/native/lib/$abi"
+  cp "$RUST_SO" "$BOX_SO" "$BUILD/native/lib/$abi/"
+done
+(cd "$BUILD/native" && find lib -type f -name '*.so' -print | zip -q "$BUILD/unsigned.apk" -@)
 
 echo "5/6 zipalign"
-"$BT/zipalign" -f 4 "$BUILD/unsigned.apk" "$BUILD/aligned.apk"
+"$BT/zipalign" -P 16 -f 4 "$BUILD/unsigned.apk" "$BUILD/aligned.apk"
 
 echo "6/6 sign"
+if [ "${METHOD_UNSIGNED:-0}" = "1" ]; then
+  cp "$BUILD/aligned.apk" "$OUT/Method-android-$VERSION_NAME-unsigned.apk"
+  echo "Готово к подписи: $OUT/Method-android-$VERSION_NAME-unsigned.apk"
+  exit 0
+fi
 if [ "${METHOD_RELEASE:-0}" = "1" ]; then
   # РЕЛИЗ. Подписываем ключом человека, лежащим вне репозитория.
   #
   # Пароль не берётся из переменных окружения и не передаётся аргументом:
   # аргументы видны в списке процессов любому пользователю машины, а
   # переменные наследуются дочерними процессами и попадают в дампы. apksigner
-  # спрашивает пароль сам, у терминала.
-  KEYSTORE="${METHOD_KEYSTORE:-$HOME/.method-keys/method-release.jks}"
+  # получает пароль из терминала или через stdin из Связки ключей.
+  KEYSTORE="${METHOD_KEYSTORE:-$HOME/.method-keys/method-release-v2.p12}"
   ALIAS="${METHOD_KEY_ALIAS:-method}"
   if [ ! -f "$KEYSTORE" ]; then
     echo "Релизного ключа нет: $KEYSTORE" >&2
@@ -132,7 +123,20 @@ if [ "${METHOD_RELEASE:-0}" = "1" ]; then
   fi
 
   APK="$OUT/Method-android-$VERSION_NAME.apk"
-  "$BT/apksigner" sign --ks "$KEYSTORE" --ks-key-alias "$ALIAS" --out "$APK" "$BUILD/aligned.apk"
+  if [ "${METHOD_USE_KEYCHAIN:-0}" = "1" ]; then
+    # Пароль передаётся по каналу прямо из Связки ключей в apksigner.
+    /usr/bin/security find-generic-password -s "network.method.client.android.release.v2" -a "$ALIAS" -w |
+      "$BT/apksigner" sign --ks "$KEYSTORE" --ks-key-alias "$ALIAS" --ks-pass stdin --v4-signing-enabled false \
+        --out "$BUILD/signed.apk" "$BUILD/aligned.apk"
+    fingerprint="$("$BT/apksigner" verify --print-certs "$BUILD/signed.apk" | awk '/certificate SHA-256 digest:/ {print $NF}' | sort -u)"
+    [ "$fingerprint" = "2cb01bd16fc43f97ff64ebd18aa45c34544f9f7bdd82ba86c39331b56237d490" ] || {
+      echo "Не совпадает сертификат Method 1.1.0" >&2
+      exit 1
+    }
+    mv "$BUILD/signed.apk" "$APK"
+  else
+    "$BT/apksigner" sign --ks "$KEYSTORE" --ks-key-alias "$ALIAS" --out "$APK" "$BUILD/aligned.apk"
+  fi
   "$BT/apksigner" verify --print-certs "$APK" | grep -iE "SHA-256 digest|verif" | sed 's/^/  /'
 
   echo

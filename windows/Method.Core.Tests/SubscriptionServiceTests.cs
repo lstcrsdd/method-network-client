@@ -254,6 +254,23 @@ public class SubscriptionServiceTests
         Assert.Equal(1, result.SkippedCount);
     }
 
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task Размер_проверяется_и_без_заголовка_длины(bool declared)
+    {
+        int calls = 0;
+        var error = await Assert.ThrowsAsync<SubscriptionException>(() => Fetch(() =>
+        {
+            calls++;
+            var content = new ByteArrayContent(new byte[8 * 1024 * 1024 + 1]);
+            if (!declared) content.Headers.ContentLength = null;
+            return new HttpResponseMessage(HttpStatusCode.OK) { Content = content };
+        }));
+        Assert.Equal(SubscriptionFailure.TooLarge, error.Failure);
+        Assert.Equal(1, calls);
+    }
+
     // MARK: Подставные части
 
     private static Func<HttpResponseMessage> Ok(string body, Action<HttpResponseMessage>? headers = null) => () =>

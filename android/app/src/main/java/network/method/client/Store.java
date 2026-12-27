@@ -37,6 +37,9 @@ final class Store {
     private static final String KEY_SOURCES = "sources";
     private static final String KEY_SELECTED = "selected";
 
+    // Несколько экранов и VpnService открывают один файл. Перенос старых
+    // записей не должен отменять очистку или более свежее обновление.
+    private static final Object STORE_LOCK = new Object();
     private final SharedPreferences prefs;
 
     Store(Context context) {
@@ -52,8 +55,7 @@ final class Store {
             // копия живёт на диске до следующей правки списка, то есть,
             // возможно, вечно.
             if (!"[]".equals(raw)) {
-                write(raw);
-                Log.i(TAG, "профили переложены в зашифрованное хранилище");
+                migrate(KEY_PROFILES, raw);
             }
             return raw;
         }
@@ -68,15 +70,15 @@ final class Store {
         }
     }
 
-    /** Записать список профилей, зашифровав. */
-    private void write(String json) {
+    private void migrate(String key, String raw) {
         try {
-            prefs.edit().putString(KEY_PROFILES, Secrets.seal(json)).apply();
-        } catch (Throwable t) {
-            // Шифрование недоступно — не пишем ВОВСЕ. Записать открытым в
-            // качестве «запасного варианта» значило бы тихо понизить защиту
-            // ровно там, где человек считает её включённой.
-            Log.e(TAG, "не записано: шифрование недоступно: " + t);
+            String sealed = Secrets.seal(raw);
+            synchronized (STORE_LOCK) {
+                if (raw.equals(prefs.getString(key, null)))
+                    prefs.edit().putString(key, sealed).apply();
+            }
+        } catch (Exception e) {
+            Log.e(TAG, "не удалось перенести данные в зашифрованное хранилище");
         }
     }
 
@@ -99,33 +101,45 @@ final class Store {
         return android.util.Base64.encodeToString(digest, android.util.Base64.NO_WRAP);
     }
 
-    String connectionProfilesJson() throws Exception {
-        String profiles = profilesJson();
-        String selected = selectedProfileKey();
-        if (selected.isEmpty()) return profiles;
-        JSONArray all = new JSONArray(profiles);
-        for (int i = 0; i < all.length(); i++) {
-            JSONObject profile = all.getJSONObject(i);
-            if (selected.equals(profileKey(profile))) {
-                return new JSONArray().put(profile).toString();
+    String connectionProfilesJson(String selected) throws Exception {
+        if (selected.isEmpty()) return profilesJson();
+        // Не смешиваем ключи и узлы разных подписок при ручном выборе.
+        JSONArray src = sources();
+        for (int i = 0; i < src.length(); i++) {
+            JSONObject source = src.getJSONObject(i);
+            JSONArray group = source.getJSONArray("profiles");
+            for (int j = 0; j < group.length(); j++) {
+                JSONObject chosen = group.getJSONObject(j);
+                if (!selected.equals(profileKey(chosen))) continue;
+                JSONArray ordered = new JSONArray().put(chosen);
+                if (!source.optString("url").isEmpty()) {
+                    for (int k = 0; k < group.length(); k++) {
+                        JSONObject p = group.getJSONObject(k);
+                        if (!selected.equals(profileKey(p))) ordered.put(p);
+                    }
+                }
+                return ordered.toString();
             }
         }
         throw new IllegalStateException("Выбранный сервер исчез из списка. Откройте «Серверы» и выберите другой или включите автовыбор.");
     }
 
+    private String countedProfiles;
+    private int count;
+
     int profileCount() {
         try {
-            return new JSONArray(profilesJson()).length();
+            String record = prefs.getString(KEY_PROFILES, "[]");
+            if (!record.equals(countedProfiles)) {
+                count = new JSONArray(Secrets.isSealed(record) ? Secrets.open(record) : profilesJson()).length();
+                countedProfiles = record;
+            }
+            return count;
         } catch (Exception e) {
             return 0;
         }
     }
 
-    /**
-     * Добавить профили из текста: одна ссылка или целое тело подписки.
-     *
-     * @return сколько добавлено и сколько строк оказалось негодными
-     */
     /**
      * Источники узлов.
      *
@@ -176,12 +190,7 @@ final class Store {
         return out;
     }
 
-    private void writeSources(JSONArray sources) {
-        try {
-            prefs.edit().putString(KEY_SOURCES, Secrets.seal(sources.toString())).apply();
-        } catch (Throwable t) {
-            Log.e(TAG, "источники не записаны: " + t);
-        }
+    private boolean writeSources(JSONArray sources) {
         // Плоский список остаётся как есть: его читает сборщик конфига, и
         // держать два представления в согласии дешевле, чем переучивать всё
         // разом.
@@ -191,27 +200,33 @@ final class Store {
                     ? null : sources.optJSONObject(i).optJSONArray("profiles");
             for (int j = 0; ps != null && j < ps.length(); j++) all.put(ps.opt(j));
         }
-        write(all.toString());
+        try {
+            JSONArray urls = new JSONArray();
+            for (int i = 0; i < sources.length(); i++) {
+                String url = sources.getJSONObject(i).optString("url");
+                if (!url.isEmpty()) urls.put(url);
+            }
+            // Профили, группы и адреса подписок меняются одним снимком.
+            SharedPreferences.Editor edit = prefs.edit().putString(KEY_SOURCES, Secrets.seal(sources.toString()))
+                    .putString(KEY_PROFILES, Secrets.seal(all.toString()))
+                    .putString(KEY_SUBSCRIPTIONS, Secrets.seal(urls.toString()));
+            synchronized (STORE_LOCK) { edit.apply(); }
+            return true;
+        } catch (Exception e) {
+            Log.e(TAG, "не удалось сохранить список серверов");
+            return false;
+        }
     }
 
     /** Удалить источник целиком вместе с его узлами. */
-    void removeSource(String id) {
+    boolean removeSource(String id) {
         JSONArray src = sources();
         JSONArray kept = new JSONArray();
         for (int i = 0; i < src.length(); i++) {
             JSONObject o = src.optJSONObject(i);
             if (o != null && !id.equals(o.optString("id"))) kept.put(o);
         }
-        writeSources(kept);
-        if (!"manual".equals(id)) forgetSubscription(id);
-    }
-
-    private void forgetSubscription(String url) {
-        List<String> list = subscriptions();
-        if (!list.remove(url)) return;
-        JSONArray a = new JSONArray();
-        for (String u : list) a.put(u);
-        prefs.edit().putString(KEY_SUBSCRIPTIONS, a.toString()).apply();
+        return writeSources(kept);
     }
 
     /**
@@ -269,8 +284,8 @@ final class Store {
                         .put("profiles", fresh));
             }
 
-            writeSources(out);
-            Log.i(TAG, "источник " + id + ": узлов " + fresh.length() + ", негодных строк " + bad);
+            if (!writeSources(out)) return Result.failure("не удалось сохранить серверы");
+            Log.i(TAG, "добавлено узлов " + fresh.length() + ", негодных строк " + bad);
             return Result.success(fresh.length(), bad);
         } catch (Throwable t) {
             return Result.failure(String.valueOf(t.getMessage()));
@@ -311,25 +326,23 @@ final class Store {
     }
 
     void clear() {
-        prefs.edit().remove(KEY_SOURCES).apply();
-        prefs.edit().remove(KEY_PROFILES).remove(KEY_SELECTED).apply();
+        synchronized (STORE_LOCK) {
+            prefs.edit().remove(KEY_SOURCES).remove(KEY_PROFILES)
+                    .remove(KEY_SELECTED).remove(KEY_SUBSCRIPTIONS).apply();
+        }
     }
 
     List<String> subscriptions() {
         List<String> out = new ArrayList<>();
         try {
-            JSONArray a = new JSONArray(prefs.getString(KEY_SUBSCRIPTIONS, "[]"));
+            String raw = prefs.getString(KEY_SUBSCRIPTIONS, "[]");
+            JSONArray a = new JSONArray(Secrets.open(raw));
             for (int i = 0; i < a.length(); i++) out.add(a.getString(i));
+            if (!Secrets.isSealed(raw) && !out.isEmpty())
+                migrate(KEY_SUBSCRIPTIONS, raw);
         } catch (Exception ignored) {
         }
         return out;
-    }
-
-    void rememberSubscription(String url) {
-        List<String> list = subscriptions();
-        if (list.contains(url)) return;
-        list.add(url);
-        prefs.edit().putString(KEY_SUBSCRIPTIONS, new JSONArray(list).toString()).apply();
     }
 
     /** Итог добавления: сколько приехало и что пошло не так. */

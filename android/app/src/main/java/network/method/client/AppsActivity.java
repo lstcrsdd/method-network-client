@@ -49,6 +49,7 @@ public final class AppsActivity extends Activity {
     private AppRules rules;
     private LinearLayout list;
     private TextView modeLine;
+    private TextView applyRules;
     private String filter = "";
     private List<Entry> apps = new ArrayList<>();
     /** Отличает «ещё читаем» от «прочитали, и там пусто». */
@@ -67,6 +68,12 @@ public final class AppsActivity extends Activity {
             this.icon = icon;
             this.system = system;
         }
+    }
+
+    @Override protected void onDestroy() {
+        worker.shutdown();
+        ui.removeCallbacksAndMessages(null);
+        super.onDestroy();
     }
 
     @Override
@@ -102,12 +109,35 @@ public final class AppsActivity extends Activity {
         modeLine.setPadding(0, Ui.dp(this, 4), 0, Ui.dp(this, 12));
         head.addView(modeLine);
 
+        applyRules = new TextView(this);
+        Ui.label(applyRules);
+        applyRules.setText("Применить и переподключиться");
+        applyRules.setTextColor(Ui.BG);
+        applyRules.setMinHeight(Ui.dp(this, 48));
+        applyRules.setGravity(Gravity.CENTER);
+        applyRules.setBackground(Deco.pill(this, Ui.ACCENT, Ui.ACCENT));
+        applyRules.setFocusable(true);
+        applyRules.setOnClickListener(v -> {
+            if (MethodVpnService.status != MethodVpnService.STATUS_CONNECTED) {
+                updateModeLine();
+                return;
+            }
+            android.widget.Toast.makeText(this, "Переподключаем VPN…", android.widget.Toast.LENGTH_SHORT).show();
+            startService(new android.content.Intent(this, MethodVpnService.class)
+                    .setAction(MethodVpnService.ACTION_START));
+            finish();
+        });
+        LinearLayout.LayoutParams action = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        action.bottomMargin = Ui.dp(this, 10);
+        head.addView(applyRules, action);
+
         // Сброс — рядом с режимами и только когда есть что сбрасывать. Снимать
         // отметки по одной, чтобы вернуться к «всё через туннель», — работа,
         // которую человек не должен делать руками.
-        if (!rules.isEmpty()) {
+        if (!rules.isEmpty() || AppRules.MODE_ONLY.equals(rules.mode())) {
             TextView reset = new TextView(this);
-            reset.setText("Снять все отметки");
+            reset.setText("Вернуть все приложения в туннель");
             Ui.label(reset);
             reset.setTextColor(Ui.WARN);
             reset.setPadding(0, 0, 0, Ui.dp(this, 12));
@@ -122,6 +152,7 @@ public final class AppsActivity extends Activity {
 
         EditText search = new EditText(this);
         search.setHint("поиск");
+        search.setText(filter);
         search.setTextColor(Ui.TEXT);
         search.setHintTextColor(Ui.TEXT_3);
         search.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
@@ -192,7 +223,7 @@ public final class AppsActivity extends Activity {
         TextView b = new TextView(this);
         b.setText(text);
         Ui.label(b);
-        b.setTextColor(active ? Ui.TEXT : Ui.TEXT_3);
+        b.setTextColor(active ? Ui.TEXT : Ui.TEXT_2);
         if (active) b.setTypeface(Ui.SEMIBOLD);
         b.setGravity(Gravity.CENTER);
         b.setPadding(0, Ui.dp(this, 12), 0, Ui.dp(this, 12));
@@ -233,8 +264,12 @@ public final class AppsActivity extends Activity {
     }
 
     private void updateModeLine() {
-        modeLine.setText(rules.summary()
-                + "\nПравила вступят в силу при следующем подключении.");
+        boolean connected = MethodVpnService.status == MethodVpnService.STATUS_CONNECTED;
+        boolean empty = AppRules.MODE_ONLY.equals(rules.mode()) && rules.isEmpty();
+        applyRules.setVisibility(connected && !empty ? View.VISIBLE : View.GONE);
+        modeLine.setText(rules.summary() + (connected
+                ? "\nДо переподключения действуют прежние правила."
+                : "\nПравила вступят в силу при подключении."));
     }
 
     /**
@@ -305,7 +340,7 @@ public final class AppsActivity extends Activity {
         }
         apps = found;
         loaded = true;
-        ui.post(this::renderList);
+        ui.post(() -> { if (!isDestroyed()) renderList(); });
     }
 
     private void renderList() {
@@ -499,11 +534,11 @@ public final class AppsActivity extends Activity {
     private boolean warned;
 
     private void warnReconnect() {
-        if (warned) return;
+        if (warned || applyRules.getVisibility() == View.VISIBLE) return;
         if (MethodVpnService.status != MethodVpnService.STATUS_CONNECTED) return;
         warned = true;
         android.widget.Toast.makeText(this,
-                "правила изменены — переподключитесь, чтобы они заработали",
+                "Изменения вступят в силу после переподключения",
                 android.widget.Toast.LENGTH_LONG).show();
     }
 }

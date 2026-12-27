@@ -1,0 +1,9 @@
+--- a/stack_gvisor_filter.go
++++ b/stack_gvisor_filter.go
+@@ -21,1 +21,5 @@
+-func (w *LinkEndpointFilter) Attach(dispatcher stack.NetworkDispatcher) {
++func (w *LinkEndpointFilter) Attach(dispatcher stack.NetworkDispatcher) {
++	if dispatcher == nil {
++		w.LinkEndpoint.Attach(nil)
++		return
++	}

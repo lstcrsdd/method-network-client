@@ -91,6 +91,7 @@ final class LaneOrchestrator {
     private String failedAxis;
     private int deadStreak;
     private long nextGroupCheckMs;
+    private final PreferredRoutes preferred;
 
     interface Listener {
         /** Что сделала автоматика и почему. Без объяснения она читается как своеволие. */
@@ -103,7 +104,7 @@ final class LaneOrchestrator {
          * @param alive     сколько способов пройти ответило
          * @param total     сколько объявлено
          */
-        void onPaths(String pathHuman, int alive, int total);
+        void onPaths(String pathHuman, int alive, int total, boolean currentOk);
 
         /**
          * Тег маршрута, который несёт трафик прямо сейчас.
@@ -127,7 +128,8 @@ final class LaneOrchestrator {
         }
     }
 
-    LaneOrchestrator(android.content.Context context, ClashApi api, Listener listener) {
+    LaneOrchestrator(android.content.Context context, ClashApi api, PreferredRoutes preferred, Listener listener) {
+        this.preferred = preferred;
         this.context = context.getApplicationContext();
         this.api = api;
         this.listener = listener;
@@ -215,13 +217,17 @@ final class LaneOrchestrator {
 
     void stop() {
         running = false;
-        timer.shutdownNow();
         probePool.shutdownNow();
-        persistState();
-        if (engine != null) {
-            engine.close();
-            engine = null;
-        }
+        // Единственный владелец JNI-дескриптора — поток таймера.
+        // Закрываем его после уже начатого замера, без гонки с nativeObserve.
+        timer.execute(() -> {
+            persistState();
+            if (engine != null) {
+                engine.close();
+                engine = null;
+            }
+        });
+        timer.shutdown();
     }
 
     private void schedule(long delayMs) {
@@ -234,6 +240,7 @@ final class LaneOrchestrator {
     }
 
     private void tick() {
+        if (!running) return;
         long step = (decided || ticks > 150) ? STEP_MS : WARMUP_STEP_MS;
         long started = System.nanoTime() / 1_000_000L;
         try {
@@ -256,6 +263,7 @@ final class LaneOrchestrator {
     private void runOnce() throws Exception {
         JSONObject proxies = api.proxies().getJSONObject("proxies");
 
+        if (!running) return;
         // Что ядро выбрало сейчас. Сам решающий слой в сеть не ходит и знать
         // этого не может.
         List<String> axes = new ArrayList<>();
@@ -283,7 +291,7 @@ final class LaneOrchestrator {
         // Движок считает возраст замеров от ОБЪЯВЛЕННОГО шага, поэтому
         // расхождение не просто медлит — оно ещё и врёт ему про время.
         long now = System.nanoTime() / 1_000_000L;
-        Map<String, Integer> measured = new HashMap<>();
+        Map<String, Integer> measured = new java.util.concurrent.ConcurrentHashMap<>();
         List<java.util.concurrent.Callable<Void>> probes = new ArrayList<>();
         for (String axis : axes) {
             if (!axisByTag.containsKey(axis)) continue;
@@ -294,7 +302,15 @@ final class LaneOrchestrator {
                 } catch (Throwable t) {
                     ms = -1;
                 }
-                synchronized (measured) { measured.put(axis, ms); }
+                measured.put(axis, ms);
+                return null;
+            });
+        }
+        for (String tag : PreferredRoutes.currentMembers(proxies, lanes)) {
+            probes.add(() -> {
+                String url = preferred.confirming(tag)
+                        ? "https://cp.cloudflare.com/generate_204" : PROBE_URL;
+                measured.put(tag, api.delay(tag, url, PROBE_TIMEOUT_MS));
                 return null;
             });
         }
@@ -305,6 +321,7 @@ final class LaneOrchestrator {
             return;
         }
 
+        if (!running) return;
         // Замеры отдаём движку ПОСЛЕДОВАТЕЛЬНО: он живёт за границей в общем
         // слое и не обязан быть готовым к нескольким потокам разом.
         List<String> silent = new ArrayList<>();
@@ -332,8 +349,10 @@ final class LaneOrchestrator {
             String chosen = webLane.optString("now", "");
             if (chosen.startsWith("AX.")) currentTag = chosen;
         }
+        String active = webLane == null ? "" : webLane.optString("now");
+        Integer delay = measured.get(active);
         listener.onPaths(currentTag == null ? null : humanAxis(currentTag.substring(3)),
-                axes.size() - silent.size(), axes.size());
+                axes.size() - silent.size(), axes.size(), delay != null && delay >= 0);
 
         // Какой именно узел внутри оси выбрало ядро. Спрашиваем ЕГО, а не
         // считаем сами: внутри оси выбор делает ядро по своим замерам.
@@ -360,7 +379,18 @@ final class LaneOrchestrator {
                 if (!chosenRoute.isEmpty()) routeTag = chosenRoute;
             }
         }
+        if (webLane != null && PreferredRoutes.manual(webLane.optString("now"))) {
+            routeTag = webLane.optString("now");
+        }
         listener.onNode(routeTag);
+        if (!running || Thread.currentThread().isInterrupted()) return;
+        preferred.reconcile(proxies, lanes, measured, (lane, axis) -> {
+            if (!running || !api.select(lane, axis)) return false;
+            Integer handle = laneByTag.get(lane), pathHandle = axisByTag.get(axis);
+            if (handle != null && pathHandle != null) engine.laneApplied(handle, pathHandle);
+            listener.onDecision("Выбранный узел не отвечает. Включён резерв из той же подписки.");
+            return true;
+        });
 
         boolean rescued = rescueFromDeadAxis(currentTag, silent, webLane);
         applyDecisions(engine.reconcile(now), proxies, silent, rescued);
@@ -409,8 +439,9 @@ final class LaneOrchestrator {
         if (alive == null) {
             // Молчат все. Переставлять некуда, и молчать об этом нельзя:
             // человек обязан знать, что защиты сейчас нет ни по одному пути.
-            Log.w(TAG, "молчат все способы пройти — переставлять некуда");
-            listener.onDecision("ни один способ пройти не отвечает — проверьте сеть");
+            if (deadStreak == 2) {
+                listener.onDecision("ни один способ пройти не отвечает — проверьте сеть");
+            }
             return false;
         }
         if (api.select(DEFAULT_LANE, alive)) {
@@ -457,6 +488,8 @@ final class LaneOrchestrator {
             String laneTag = tagByLane.get(a.optInt("lane", -1));
             if (laneTag == null || (rescued && DEFAULT_LANE.equals(laneTag))) continue;
 
+            JSONObject currentLane = proxies.optJSONObject(laneTag);
+            if (currentLane != null && PreferredRoutes.manual(currentLane.optString("now"))) continue;
             int routeHandle = a.optInt("route", -1);
             String axisTag = tagByAxis.get(routeHandle);
             String text = a.optString("text", "");

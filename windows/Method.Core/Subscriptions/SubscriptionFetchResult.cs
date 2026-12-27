@@ -54,6 +54,7 @@ public enum SubscriptionFailure
     /// фиктивного узла, чтобы его увидел любой клиент.
     /// </summary>
     ProviderMessage,
+    TooLarge,
 }
 
 public sealed class SubscriptionException : Exception
@@ -65,6 +66,9 @@ public sealed class SubscriptionException : Exception
 
     public static SubscriptionException Network(string what) =>
         new(SubscriptionFailure.Network, $"Не удалось загрузить подписку: {what}");
+
+    public static SubscriptionException TooLarge() =>
+        new(SubscriptionFailure.TooLarge, "Размер подписки превышает 8 МБ");
 
     public static SubscriptionException Empty() =>
         new(SubscriptionFailure.Empty, "Подписка пуста или ссылки не распознаны");

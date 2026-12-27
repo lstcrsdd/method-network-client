@@ -88,7 +88,7 @@ final class LibboxRunner {
                 return null;
             }
             if ("writeDebugMessage".equals(name) || "writeMessage".equals(name)) {
-                Log.d(TAG, args != null && args.length > 0 ? String.valueOf(args[args.length - 1]) : "");
+                // Сообщения ядра могут содержать адреса узлов. Не пишем их в logcat.
                 return null;
             }
             if ("getSystemProxyStatus".equals(name)) return null;
@@ -134,58 +134,26 @@ final class LibboxRunner {
         }
     }
 
-    /**
-     * Раздельная маршрутизация по приложениям.
-     *
-     * <p>Три способа промахнуться, и каждый выпускает трафик открытым.
-     *
-     * <p>ПЕРВЫЙ: смешать режимы. Android не позволяет вызывать
-     * {@code addAllowedApplication} и {@code addDisallowedApplication} на одном
-     * построителе — второй вызов бросает исключение, туннель не встаёт вовсе.
-     * Поэтому режимы разведены жёстко, без «а ещё на всякий случай».
-     *
-     * <p>ВТОРОЙ: пустой список в режиме «только выбранные». Тогда в туннель не
-     * попадает НИЧЕГО, а человек видит «Защищено». Пустой список здесь означает
-     * «правил нет» и режим игнорируется — молча защитить всё безопаснее, чем
-     * молча выпустить всё.
-     *
-     * <p>ТРЕТИЙ: удалённое приложение. Пакет, которого больше нет, роняет
-     * построитель на {@code NameNotFoundException} — а список правил переживает
-     * удаление приложений. Пропускаем такой пакет и говорим об этом в журнал.
-     *
-     * <p>Себя выводим из туннеля всегда, когда это допустимо режимом: ядро
-     * открывает сокеты к узлам от нашего имени, и если завернуть их обратно в
-     * туннель, получится петля. В режиме «только выбранные» нас в списке нет,
-     * значит мы и так снаружи.
-     */
     private void applyAppRules(VpnService.Builder builder) throws Exception {
-        AppRules rules = new AppRules(service);
-        boolean only = AppRules.MODE_ONLY.equals(rules.mode()) && !rules.isEmpty();
-
-        if (!only) {
-            builder.addDisallowedApplication(service.getPackageName());
-            if (AppRules.MODE_EXCEPT.equals(rules.mode())) {
-                for (String pkg : rules.packages()) {
-                    if (pkg.equals(service.getPackageName())) continue;
-                    try {
-                        builder.addDisallowedApplication(pkg);
-                    } catch (Throwable t) {
-                        Log.w(TAG, "приложение пропущено (" + pkg + "): " + t);
-                    }
+        new AppRules(service).apply(service.getPackageName(), new AppRouting.Builder() {
+            @Override public boolean allow(String pkg) {
+                try {
+                    builder.addAllowedApplication(pkg);
+                    return true;
+                } catch (android.content.pm.PackageManager.NameNotFoundException missing) {
+                    return false;
                 }
             }
-            return;
-        }
 
-        for (String pkg : rules.packages()) {
-            // Себя в туннель не пускаем даже по ошибке: это прямая петля.
-            if (pkg.equals(service.getPackageName())) continue;
-            try {
-                builder.addAllowedApplication(pkg);
-            } catch (Throwable t) {
-                Log.w(TAG, "приложение пропущено (" + pkg + "): " + t);
+            @Override public boolean exclude(String pkg) {
+                try {
+                    builder.addDisallowedApplication(pkg);
+                    return true;
+                } catch (android.content.pm.PackageManager.NameNotFoundException missing) {
+                    return false;
+                }
             }
-        }
+        });
     }
 
     private int openTun(Object options) throws Exception {
@@ -253,9 +221,9 @@ final class LibboxRunner {
         call(setupOptions, "setWorkingPath", work.getAbsolutePath());
         call(setupOptions, "setTempPath", temp.getAbsolutePath());
         call(setupOptions, "setCommandServerListenPort", 0);
-        call(setupOptions, "setCommandServerSecret", "method-vpn");
+        call(setupOptions, "setCommandServerSecret", ApiSecret.randomToken());
         call(setupOptions, "setLogMaxLines", 300L);
-        call(setupOptions, "setDebug", true);
+        call(setupOptions, "setDebug", false);
         call(setupOptions, "setFixAndroidStack", true);
         libboxClass.getMethod("setup", setupOptionsClass).invoke(null, setupOptions);
         libboxClass.getMethod("setLocale", String.class).invoke(null, "ru-RU");
@@ -583,7 +551,7 @@ final class LibboxRunner {
         call(owner, "setUserId", -1);
         call(owner, "setUserName", "");
         call(owner, "setProcessPath", "");
-        call(owner, "setAndroidPackageName", "");
+        call(owner, "setAndroidPackageNames", stringIterator(Collections.emptyList()));
         return owner;
     }
 

@@ -87,18 +87,8 @@ Name: "russian"; MessagesFile: "compiler:Languages\Russian.isl"
 [Tasks]
 Name: "desktopicon"; Description: "Создать ярлык на рабочем столе"; GroupDescription: "Дополнительно:"; Flags: checkedonce
 
-[InstallDelete]
-; Прежние сборки раскладывались россыпью: сотни библиотек .NET рядом с exe.
-; Нынешняя — один самодостаточный файл, и соседи ему не нужны. Оставить их —
-; значит держать в каталоге двести мегабайт мусора и сбивать с толку того, кто
-; туда заглянет: рядом с новым Method.exe лежал бы Method.dll позапрошлой
-; версии. Каталог наш, других владельцев у него нет; собственный деинсталлятор
-; Inno (unins000.*) под маску не попадает намеренно.
-Type: files; Name: "{app}\*.dll"
-Type: files; Name: "{app}\*.json"
-Type: files; Name: "{app}\*.pdb"
-Type: files; Name: "{app}\createdump.exe"
-
+; Каталог выбирает пользователь. Inno учитывает собственные файлы в журнале
+; установки, очистка по маскам здесь затронула бы чужие данные.
 [Files]
 ; Один самодостаточный файл: движок sing-box и wintun.dll вшиты в него и
 ; раскладываются при установке.
@@ -108,12 +98,12 @@ Source: "{#Source}\{#ExeName}"; DestDir: "{app}"; Flags: ignoreversion
 ; .NET его не убирает. Без неё клиент работает, но выбор узла ведёт сам движок,
 ; а не ядро, поэтому отсутствие файла — повод остановить сборку установщика, и
 ; проверка стоит в build-installer.ps1.
-Source: "{#Source}\method_core_ffi.dll"; DestDir: "{app}"; Flags: ignoreversion skipifsourcedoesntexist
+Source: "{#Source}\method_core_ffi.dll"; DestDir: "{app}"; Flags: ignoreversion
 
 ; Обязательства GPL: текст лицензии и сведения о сторонних компонентах едут
 ; вместе со сборкой, потому что обязательство возникает из самой раздачи.
 Source: "..\..\LICENSE"; DestDir: "{app}"; Flags: ignoreversion
-Source: "..\..\COPYRIGHT"; DestDir: "{app}"; Flags: ignoreversion skipifsourcedoesntexist
+Source: "..\..\COPYRIGHT"; DestDir: "{app}"; Flags: ignoreversion
 
 [Icons]
 Name: "{group}\{#Name}"; Filename: "{app}\{#ExeName}"
@@ -150,10 +140,8 @@ begin
   Exec('sc.exe', 'stop MethodTunnel', '', SW_HIDE, ewWaitUntilTerminated, Code);
   Sleep(1500);
 
-  // Гасим только свой образ. Никаких общих taskkill по имени sing-box: под ним
-  // на машине может работать чужой клиент, и он тут ни при чём.
-  Exec('taskkill.exe', '/F /IM Method.exe /T', '', SW_HIDE, ewWaitUntilTerminated, Code);
-  Sleep(1000);
+  // Занятые файлы установки обрабатывает Restart Manager (CloseApplications).
+  // Одноимённые процессы из других каталогов не останавливаем.
 end;
 
 // Проверка, что замена действительно состоялась. Молчаливый пропуск занятого
@@ -166,7 +154,7 @@ begin
   if not GetVersionNumbersString(ExpandConstant('{app}\{#ExeName}'), Installed) then
     Exit;
 
-  if Pos('{#Version}', Installed) <> 1 then
+  if Pos('{#Version}.', Installed + '.') <> 1 then
     MsgBox('Внимание: на диске осталась версия ' + Installed + ' вместо {#Version}.' + #13#10 +
            'Файл был занят и не заменился. Закройте Method и запустите установку заново.',
            mbError, MB_OK);

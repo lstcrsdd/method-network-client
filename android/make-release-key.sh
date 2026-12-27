@@ -18,6 +18,7 @@
 # подписками, сценариями и правилами по приложениям.
 # Потеря ключа = потеря возможности выпускать обновления. Насовсем.
 set -euo pipefail
+umask 077
 
 JBR="/Applications/Android Studio.app/Contents/jbr/Contents/Home"
 KEYTOOL="$JBR/bin/keytool"
@@ -25,7 +26,7 @@ KEYTOOL="$JBR/bin/keytool"
 [ -x "$KEYTOOL" ] || { echo "keytool не найден: поставьте JDK или Android Studio" >&2; exit 1; }
 
 KEYS_DIR="${METHOD_KEYS_DIR:-$HOME/.method-keys}"
-KEYSTORE="${METHOD_KEYSTORE:-$KEYS_DIR/method-release.jks}"
+KEYSTORE="${METHOD_KEYSTORE:-$KEYS_DIR/method-release-v2.p12}"
 ALIAS="${METHOD_KEY_ALIAS:-method}"
 
 if [ -f "$KEYSTORE" ]; then
@@ -54,7 +55,7 @@ TEXT
 "$KEYTOOL" -genkeypair -v \
     -keystore "$KEYSTORE" \
     -alias "$ALIAS" \
-    -keyalg RSA -keysize 4096 \
+    -storetype PKCS12 -keyalg RSA -keysize 4096 \
     -validity 10000
 
 chmod 600 "$KEYSTORE"

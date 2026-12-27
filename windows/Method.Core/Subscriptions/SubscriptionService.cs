@@ -55,7 +55,7 @@ public sealed class SubscriptionService(HttpClient http, IDeviceIdentity device)
             {
                 // Сообщение провайдера от имени клиента не зависит — пробовать
                 // другое имя незачем.
-                if (e.Failure == SubscriptionFailure.ProviderMessage) throw;
+                if (e.Failure is SubscriptionFailure.ProviderMessage or SubscriptionFailure.TooLarge) throw;
                 last = e;
             }
         }
@@ -82,24 +82,22 @@ public sealed class SubscriptionService(HttpClient http, IDeviceIdentity device)
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
         timeout.CancelAfter(TimeSpan.FromSeconds(15));
 
-        HttpResponseMessage response;
-        byte[] body;
         try
         {
-            response = await http.SendAsync(request, timeout.Token).ConfigureAwait(false);
-            body = await response.Content.ReadAsByteArrayAsync(timeout.Token).ConfigureAwait(false);
-        }
-        catch (OperationCanceledException) when (!ct.IsCancellationRequested)
-        {
-            throw SubscriptionException.Network("сервер не ответил за 15 с");
-        }
-        catch (HttpRequestException e)
-        {
-            throw SubscriptionException.Network(e.Message);
-        }
-
-        using (response)
-        {
+            using var response = await http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead,
+                timeout.Token).ConfigureAwait(false);
+            const int limit = 8 * 1024 * 1024;
+            if (response.Content.Headers.ContentLength > limit) throw SubscriptionException.TooLarge();
+            await using var stream = await response.Content.ReadAsStreamAsync(timeout.Token).ConfigureAwait(false);
+            using var data = new MemoryStream();
+            var buffer = new byte[16384];
+            int count;
+            while ((count = await stream.ReadAsync(buffer, timeout.Token).ConfigureAwait(false)) != 0)
+            {
+                if (data.Length + count > limit) throw SubscriptionException.TooLarge();
+                data.Write(buffer, 0, count);
+            }
+            var body = data.ToArray();
             var htmlError = HtmlErrorMessage(body);
             if (htmlError is not null && (int)response.StatusCode >= 500)
                 throw SubscriptionException.Network($"HTTP {(int)response.StatusCode}: {htmlError}");
@@ -116,6 +114,18 @@ public sealed class SubscriptionService(HttpClient http, IDeviceIdentity device)
             }
 
             return BuildResult(response, profiles, skipped);
+        }
+        catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+        {
+            throw SubscriptionException.Network("сервер не ответил за 15 с");
+        }
+        catch (HttpRequestException e)
+        {
+            throw SubscriptionException.Network(e.Message);
+        }
+        catch (IOException e)
+        {
+            throw SubscriptionException.Network(e.Message);
         }
     }
 

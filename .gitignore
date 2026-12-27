@@ -71,3 +71,12 @@ windows/Resources/wintun.dll
 publish/
 AppPackages/
 windows/Installer/Output/
+
+# Локальные зависимости Android и результаты упаковки
+android/app/libs/*.aar
+android/dist/
+Release/
+
+# Реализации локального хранилища. На macOS secrets* скрывает оба исходника.
+!macos/Method/SecretStore.swift
+!android/app/src/main/java/network/method/client/Secrets.java
