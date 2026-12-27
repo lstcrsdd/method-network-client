@@ -2,6 +2,9 @@ package network.method.client;
 
 import android.net.ConnectivityManager;
 import android.net.InetAddresses;
+import android.net.LinkProperties;
+import android.net.Network;
+import android.net.NetworkCapabilities;
 import android.net.VpnService;
 import android.os.Build;
 import android.os.ParcelFileDescriptor;
@@ -298,18 +301,17 @@ final class LibboxRunner {
         });
     }
 
-    private static Object networkInterfaces() throws Exception {
+    private Object networkInterfaces() throws Exception {
+        PhysicalNetworkChoice choice = networkChoice();
         Class<?> iteratorClass = Class.forName("io.nekohasekai.libbox.NetworkInterfaceIterator");
         List<Object> interfaces = new ArrayList<>();
         Enumeration<java.net.NetworkInterface> all = java.net.NetworkInterface.getNetworkInterfaces();
         if (all != null) {
-            for (java.net.NetworkInterface nif : Collections.list(all)) {
-                if (!nif.isUp() || nif.isLoopback()) continue;
-                String name = nif.getName();
-                if (name == null || name.startsWith("tun") || name.startsWith("lo")) continue;
-                Object item = newNetworkInterface(nif);
-                if (name.startsWith("wlan")) interfaces.add(0, item);
-                else interfaces.add(item);
+            List<java.net.NetworkInterface> ordered = Collections.list(all);
+            ordered.sort((a, b) -> Integer.compare(choice.priority(b.getName()), choice.priority(a.getName())));
+            for (java.net.NetworkInterface nif : ordered) {
+                if (!nif.isUp() || nif.isLoopback() || choice.priority(nif.getName()) < 0) continue;
+                interfaces.add(newNetworkInterface(nif));
             }
         }
         final int[] index = {0};
@@ -411,7 +413,7 @@ final class LibboxRunner {
                 // «выход наружу: tun0 (48)» сразу после подъёма туннеля.
                 //
                 // Физический выход считает defaultPhysicalInterface(): он
-                // отбрасывает tun* и петлю и берёт первый живой с адресом.
+                // сверяет доступные интерфейсы с данными Android.
                 try {
                     reportDefaultInterface(defaultPhysicalInterface());
                 } catch (Throwable t) {
@@ -509,19 +511,53 @@ final class LibboxRunner {
         reportedInterface = key;
     }
 
-    private static java.net.NetworkInterface defaultPhysicalInterface() throws Exception {
+    // Снимок нужен также для периодической сверки, если прошивка пропустила
+    // callback. В пределах снимка сеть может исчезнуть между двумя вызовами.
+    @SuppressWarnings("deprecation")
+    private PhysicalNetworkChoice networkChoice() {
+        PhysicalNetworkChoice result = new PhysicalNetworkChoice();
+        ConnectivityManager cm = service.getSystemService(ConnectivityManager.class);
+        if (cm == null) return result;
+        try {
+            Network active = cm.getActiveNetwork();
+            NetworkCapabilities main = active == null ? null : cm.getNetworkCapabilities(active);
+            for (Network network : cm.getAllNetworks()) {
+                NetworkCapabilities caps = cm.getNetworkCapabilities(network);
+                LinkProperties link = cm.getLinkProperties(network);
+                if (caps == null || link == null) continue;
+                boolean match = main != null && main.hasTransport(NetworkCapabilities.TRANSPORT_VPN)
+                        && (sameTransport(main, caps, NetworkCapabilities.TRANSPORT_WIFI)
+                         || sameTransport(main, caps, NetworkCapabilities.TRANSPORT_CELLULAR)
+                         || sameTransport(main, caps, NetworkCapabilities.TRANSPORT_ETHERNET));
+                result.add(link.getInterfaceName(), caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN),
+                        caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET), network.equals(active),
+                        caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED), match);
+            }
+        } catch (RuntimeException unavailable) {
+            // Отсутствие снимка не должно останавливать монитор интерфейсов.
+        }
+        return result;
+    }
+
+    private static boolean sameTransport(NetworkCapabilities a, NetworkCapabilities b, int transport) {
+        return a.hasTransport(transport) && b.hasTransport(transport);
+    }
+
+    private java.net.NetworkInterface defaultPhysicalInterface() throws Exception {
         Enumeration<java.net.NetworkInterface> all = java.net.NetworkInterface.getNetworkInterfaces();
         if (all == null) return null;
-        List<java.net.NetworkInterface> candidates = new ArrayList<>();
+        PhysicalNetworkChoice choice = networkChoice();
+        java.net.NetworkInterface best = null;
+        int highest = -1;
         for (java.net.NetworkInterface nif : Collections.list(all)) {
-            if (!nif.isUp() || nif.isLoopback()) continue;
-            String name = nif.getName();
-            if (name == null || name.startsWith("tun") || name.startsWith("lo")) continue;
-            if (!hasUsableAddress(nif)) continue;
-            if (name.startsWith("wlan")) return nif;
-            candidates.add(nif);
+            if (!nif.isUp() || nif.isLoopback() || !hasUsableAddress(nif)) continue;
+            int priority = choice.priority(nif.getName());
+            if (priority > highest) {
+                best = nif;
+                highest = priority;
+            }
         }
-        return candidates.isEmpty() ? null : candidates.get(0);
+        return best;
     }
 
     private static boolean hasUsableAddress(java.net.NetworkInterface nif) {
