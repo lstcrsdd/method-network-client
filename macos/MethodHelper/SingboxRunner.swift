@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 import os.log
 
@@ -22,15 +23,9 @@ class SingboxRunner {
         get { processLock.lock(); defer { processLock.unlock() }; return _process }
         set { processLock.lock(); _process = newValue; processLock.unlock() }
     }
-    /// Пайп живого процесса. Держим ссылку, чтобы снять обработчик чтения при
-    /// остановке: брошенный `readabilityHandler` после смерти процесса
-    /// вызывается снова и снова с пустыми данными — это ровный 100% CPU в
-    /// root-демоне и утечка дескрипторов на каждом переподключении.
-    private var outputPipe: Pipe?
     private var lastConfig: String?
     private var lastExecutableURL: URL?
     private let workDirectory: URL
-    private let configFileURL: URL
     private let queue = DispatchQueue(label: "network.method.client.helper.singbox")
 
     /// Сроки ожидания дочерних процессов. Все три случая уже наблюдались в
@@ -39,12 +34,6 @@ class SingboxRunner {
     private static let checkTimeout: TimeInterval = 15
     private static let terminateTimeout: TimeInterval = 5
     private static let killTimeout: TimeInterval = 3
-
-    // Хвост stdout/stderr sing-box — чтобы вернуть вызывающему реальную причину
-    // падения, а не молчаливое "не удалось подключиться".
-    private var recentOutput: [String] = []
-    private let outputLock = NSLock()
-    private let maxOutputLines = 20
 
     // Защита от бесконечного тайт-лупа автоперезапуска при неисправимой ошибке
     // конфигурации (тот же антипаттерн, что чинили на серверах: без лимита один
@@ -64,42 +53,54 @@ class SingboxRunner {
     /// от root уже ПОСЛЕ остановки: приложение показывает «Не подключено», а
     /// весь трафик машины по-прежнему идёт в туннель. Ровно тот случай, что в
     /// правилах проекта назван опаснее честной ошибки.
-    ///
-    /// Честно: окно узкое (десятки микросекунд — между тем, как ядро реапнуто,
-    /// и тем, как блок попал в очередь), воспроизвести его в
-    /// `Scripts/core_supervisor_test.sh` не удалось. Счётчик закрывает его по
-    /// построению, а не по везению с расписанием потоков.
     private var runGeneration = 0
 
     var isRunning: Bool { process?.isRunning == true }
 
-    init() {
-        let appSupport = URL(fileURLWithPath: "/Library/Application Support/Method")
-        self.workDirectory = appSupport
-        self.configFileURL = appSupport.appendingPathComponent("config.json")
-        if !FileManager.default.fileExists(atPath: workDirectory.path) {
-            // 0700: в конфиге лежат пароли и ключи всех серверов, а каталог
-            // общесистемный — по умолчанию его прочитал бы любой пользователь.
-            try? FileManager.default.createDirectory(
-                at: workDirectory,
-                withIntermediateDirectories: true,
-                attributes: [.posixPermissions: 0o700]
-            )
+    init(workDirectory: URL = URL(fileURLWithPath: "/Library/Application Support/Method")) {
+        self.workDirectory = workDirectory
+        try? FileManager.default.createDirectory(
+            at: workDirectory, withIntermediateDirectories: true,
+            attributes: [.posixPermissions: 0o700]
+        )
+        removeLegacyConfig()
+    }
+
+    /// Прежние версии оставляли пароли профилей в config.json даже после
+    /// остановки. Удаляем только собственный файл в закрытом каталоге,
+    /// не переходим по ссылкам и не открываем содержимое.
+    private func removeLegacyConfig() {
+        let fd = open(workDirectory.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+        guard fd >= 0 else { return }
+        defer { close(fd) }
+        var dir = stat(), file = stat()
+        guard fstat(fd, &dir) == 0, dir.st_uid == geteuid(), dir.st_mode & 0o022 == 0,
+              fstatat(fd, "config.json", &file, AT_SYMLINK_NOFOLLOW) == 0,
+              file.st_mode & S_IFMT == S_IFREG, file.st_uid == geteuid() else { return }
+        if unlinkat(fd, "config.json", 0) != 0 {
+            os_log("Не удалось удалить прежнюю конфигурацию", log: logger, type: .error)
         }
     }
 
-    /// Запускает sing-box и коротко ждёт, чтобы поймать мгновенный крash (битый
+    /// Запускает sing-box и коротко ждёт, чтобы поймать мгновенный сбой (битый
     /// конфиг, недоступный TUN и т.п.) ДО ответа вызывающему — иначе клиент увидит
     /// «подключено»/«подключение», хотя процесс уже умер.
     func start(config: String, executableURL: URL) throws {
-        try queue.sync {
-            stopLocked()
-            resetOutput()
-            lastConfig = config
-            lastExecutableURL = executableURL
-            try startLocked(config: config, executableURL: executableURL)
-            try assertSurvivedStartup()
+        try queue.sync { try replaceLocked(config: config, executableURL: executableURL) }
+    }
+
+    private func replaceLocked(config: String, executableURL: URL) throws {
+        stopLocked()
+        guard !isRunning else {
+            throw NSError(domain: "SingboxRunner", code: 6, userInfo: [
+                NSLocalizedDescriptionKey: "Не удалось остановить предыдущее ядро sing-box",
+            ])
         }
+        try startLocked(config: config, executableURL: executableURL)
+        try assertSurvivedStartup()
+        // Повторный запуск разрешён только после успешного старта и до stop.
+        lastConfig = config
+        lastExecutableURL = executableURL
     }
 
     /// Ждёт короткое время и проверяет, что процесс не умер сразу.
@@ -107,19 +108,10 @@ class SingboxRunner {
         Thread.sleep(forTimeInterval: 0.8)
         guard let task = process, !task.isRunning else { return }
         let code = task.terminationStatus
-        let output = snapshotOutput()
         process = nil
-        if let pipe = outputPipe {
-            pipe.fileHandleForReading.readabilityHandler = nil
-            try? pipe.fileHandleForReading.close()
-            outputPipe = nil
-        }
-        os_log("sing-box exited immediately, code=%d output=%{public}@",
-               log: logger, type: .error, code, output)
+        os_log("sing-box exited immediately, code=%d", log: logger, type: .error, code)
         throw NSError(domain: "SingboxRunner", code: 2, userInfo: [
-            NSLocalizedDescriptionKey: output.isEmpty
-                ? "sing-box завершился сразу после запуска (код \(code))"
-                : output,
+            NSLocalizedDescriptionKey: "sing-box завершился сразу после запуска (код \(code))",
         ])
     }
 
@@ -132,51 +124,17 @@ class SingboxRunner {
                     NSLocalizedDescriptionKey: "Нет сохранённого конфига для переподключения",
                 ])
             }
-            stopLocked()
-            resetOutput()
-            try startLocked(config: config, executableURL: exe)
-            // Та же проверка, что и при первом запуске. Без неё перезапуск
-            // отвечал «успех» на умерший через полсекунды процесс, и клиент
-            // рисовал «Подключено» поверх мёртвого туннеля.
-            try assertSurvivedStartup()
+            try replaceLocked(config: config, executableURL: exe)
         }
     }
 
     private func startLocked(config: String, executableURL: URL) throws {
         runGeneration &+= 1
         let generation = runGeneration
-        try config.write(to: configFileURL, atomically: true, encoding: .utf8)
-        // atomically: true пересоздаёт файл, поэтому права ставим каждый раз.
-        try? FileManager.default.setAttributes(
-            [.posixPermissions: 0o600], ofItemAtPath: configFileURL.path
-        )
-        try checkConfig(executableURL: executableURL)
+        try checkConfig(config: config, executableURL: executableURL)
 
         let task = Process()
-        task.executableURL = executableURL
-        task.arguments = ["run", "-c", configFileURL.path]
-        task.currentDirectoryURL = workDirectory
         let startedAt = Date()
-
-        let pipe = Pipe()
-        task.standardOutput = pipe
-        task.standardError = pipe
-        pipe.fileHandleForReading.readabilityHandler = { [weak self] handle in
-            let data = handle.availableData
-            // Пустые данные = конец файла. Обработчик обязан сняться сам,
-            // иначе он будет вызываться в цикле без остановки.
-            guard !data.isEmpty else {
-                handle.readabilityHandler = nil
-                return
-            }
-            if let str = String(data: data, encoding: .utf8) {
-                let trimmed = str.trimmingCharacters(in: .newlines)
-                os_log("sing-box: %{public}@", log: self?.logger ?? .default, type: .debug, trimmed)
-                self?.appendOutput(trimmed)
-            }
-        }
-        outputPipe = pipe
-
         task.terminationHandler = { [weak self] proc in
             guard let self else { return }
             os_log("sing-box terminated: %d", log: self.logger, type: proc.terminationStatus == 0 ? .default : .error,
@@ -200,55 +158,61 @@ class SingboxRunner {
             }
         }
 
-        try task.run()
+        try launch(task, command: "run", config: config, executableURL: executableURL)
         process = task
         os_log("sing-box started PID=%d", log: logger, type: .default, task.processIdentifier)
     }
 
-    /// Проверка конфига дочерним `sing-box check`.
-    ///
-    /// Два подводных камня, оба ведут к вечному зависанию демона (а значит —
-    /// приложения, которое ждёт ответа по XPC):
-    ///  1. `waitUntilExit()` до чтения пайпа. Пайп ёмкостью 64 КБ; если ядро
-    ///     напишет больше (а на битом конфиге из подписки диагностика бывает
-    ///     длинной), оно заблокируется на write, мы — на wait, и это навсегда.
-    ///     Поэтому читаем ПАРАЛЛЕЛЬНО, обработчиком.
-    ///  2. Дочерний процесс может не завершиться вовсе. Поэтому — срок и SIGKILL.
-    private func checkConfig(executableURL: URL) throws {
-        let task = Process()
-        task.executableURL = executableURL
-        task.arguments = ["check", "-c", configFileURL.path]
-        task.currentDirectoryURL = workDirectory
-
+    /// Передаём данные через stdin для check и run. Вывод ядра может содержать
+    /// части подписки, поэтому не отправляем его в os_log и ответы XPC.
+    private func launch(_ task: Process, command: String, config: String, executableURL: URL) throws {
         let pipe = Pipe()
-        task.standardOutput = pipe
-        task.standardError = pipe
+        let writer = pipe.fileHandleForWriting
+        defer { try? writer.close() }
+        task.executableURL = executableURL
+        task.arguments = [command, "-c", "stdin"]
+        task.currentDirectoryURL = workDirectory
+        task.standardInput = pipe
+        task.standardOutput = FileHandle.nullDevice
+        task.standardError = FileHandle.nullDevice
 
-        var collected = Data()
-        let collectLock = NSLock()
-        let handle = pipe.fileHandleForReading
-        handle.readabilityHandler = { h in
-            let chunk = h.availableData
-            guard !chunk.isEmpty else { h.readabilityHandler = nil; return }
-            collectLock.lock(); collected.append(chunk); collectLock.unlock()
-        }
-
+        // Досрочный выход ядра не должен убивать демон по SIGPIPE. Если оно
+        // перестало читать, большая подписка не должна навечно блокировать stop.
+        let fd = writer.fileDescriptor
+        let deliveryError = NSError(domain: "SingboxRunner", code: 5, userInfo: [
+            NSLocalizedDescriptionKey: "Не удалось передать конфигурацию sing-box",
+        ])
+        guard fcntl(fd, F_SETNOSIGPIPE, 1) == 0,
+              fcntl(fd, F_SETFL, O_NONBLOCK) == 0 else { throw deliveryError }
         try task.run()
-        let finished = waitForExit(task, timeout: Self.checkTimeout)
-        if !finished { hardKill(task) }
-        handle.readabilityHandler = nil
-        try? handle.close()
-
-        collectLock.lock()
-        let output = String(data: collected, encoding: .utf8)?
-            .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        collectLock.unlock()
-
-        if !output.isEmpty {
-            appendOutput(output)
-            os_log("sing-box check: %{public}@", log: logger, type: .debug, output)
+        let deadline = DispatchTime.now() + .seconds(3)
+        let delivered = Data(config.utf8).withUnsafeBytes { bytes -> Bool in
+            guard let base = bytes.baseAddress else { return false }
+            var writable = pollfd(fd: fd, events: Int16(POLLOUT), revents: 0)
+            var offset = 0
+            while offset < bytes.count {
+                guard DispatchTime.now() < deadline else { return false }
+                let n = write(fd, base.advanced(by: offset), bytes.count - offset)
+                if n > 0 { offset += n; continue }
+                if n < 0 && errno == EINTR { continue }
+                guard n < 0 && errno == EAGAIN else { return false }
+                if poll(&writable, 1, 100) < 0 && errno != EINTR { return false }
+            }
+            return true
         }
+        guard delivered else {
+            hardKill(task)
+            throw deliveryError
+        }
+    }
 
+    private func checkConfig(config: String, executableURL: URL) throws {
+        let task = Process()
+        // Передача конфига укладывается в общий срок проверки.
+        let deadline = DispatchTime.now() + Self.checkTimeout
+        try launch(task, command: "check", config: config, executableURL: executableURL)
+        let finished = waitForExit(task, deadline: deadline)
+        if !finished { hardKill(task) }
         guard finished else {
             throw NSError(domain: "SingboxRunner", code: 4, userInfo: [
                 NSLocalizedDescriptionKey:
@@ -257,9 +221,7 @@ class SingboxRunner {
         }
         guard task.terminationStatus == 0 else {
             throw NSError(domain: "SingboxRunner", code: 3, userInfo: [
-                NSLocalizedDescriptionKey: output.isEmpty
-                    ? "sing-box check завершился с кодом \(task.terminationStatus)"
-                    : output,
+                NSLocalizedDescriptionKey: "sing-box отклонил конфигурацию (код \(task.terminationStatus))",
             ])
         }
     }
@@ -270,13 +232,8 @@ class SingboxRunner {
         // успеет проснуться очередь».
         runGeneration &+= 1
         restartTimestamps.removeAll()
-        // Обработчик снимаем всегда, даже если процесс уже мёртв: иначе он
-        // остаётся висеть на закрытом дескрипторе.
-        if let pipe = outputPipe {
-            pipe.fileHandleForReading.readabilityHandler = nil
-            try? pipe.fileHandleForReading.close()
-            outputPipe = nil
-        }
+        lastConfig = nil
+        lastExecutableURL = nil
         guard let task = process, task.isRunning else { process = nil; return }
         os_log("Stopping sing-box…", log: logger, type: .default)
         task.terminationHandler = nil
@@ -285,17 +242,16 @@ class SingboxRunner {
         // разборке utun (а это ровно тот случай, ради которого его и
         // останавливают), демон не возвращается из stopTunnel никогда, и у
         // человека намертво залипает кнопка «Отключить».
-        if !waitForExit(task, timeout: Self.terminateTimeout) {
+        if !waitForExit(task, deadline: .now() + Self.terminateTimeout) {
             os_log("sing-box не завершился по SIGTERM — SIGKILL", log: logger, type: .error)
             hardKill(task)
         }
-        process = nil
+        if !task.isRunning { process = nil }
     }
 
     /// Ждёт завершения не дольше срока. `true` — процесс завершился сам.
-    private func waitForExit(_ task: Process, timeout: TimeInterval) -> Bool {
-        let deadline = Date().addingTimeInterval(timeout)
-        while task.isRunning && Date() < deadline {
+    private func waitForExit(_ task: Process, deadline: DispatchTime) -> Bool {
+        while task.isRunning && DispatchTime.now() < deadline {
             usleep(50_000)
         }
         return !task.isRunning
@@ -304,7 +260,7 @@ class SingboxRunner {
     private func hardKill(_ task: Process) {
         guard task.isRunning else { return }
         kill(task.processIdentifier, SIGKILL)
-        _ = waitForExit(task, timeout: Self.killTimeout)
+        _ = waitForExit(task, deadline: .now() + Self.killTimeout)
     }
 
     /// true — можно перезапускать; false — превышен лимит попыток за окно времени.
@@ -313,21 +269,5 @@ class SingboxRunner {
         restartTimestamps.append(now)
         restartTimestamps.removeAll { now.timeIntervalSince($0) > Self.restartWindow }
         return restartTimestamps.count <= Self.maxRestartsInWindow
-    }
-
-    private func resetOutput() {
-        outputLock.lock(); recentOutput.removeAll(); outputLock.unlock()
-    }
-
-    private func appendOutput(_ line: String) {
-        outputLock.lock()
-        recentOutput.append(line)
-        if recentOutput.count > maxOutputLines { recentOutput.removeFirst() }
-        outputLock.unlock()
-    }
-
-    private func snapshotOutput() -> String {
-        outputLock.lock(); defer { outputLock.unlock() }
-        return recentOutput.joined(separator: "\n")
     }
 }

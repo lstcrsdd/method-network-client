@@ -447,12 +447,14 @@ final class MethodController: ObservableObject {
         policyPendingRestart = false
         let sessionPolicy = policy
         connectTask = Task { [weak self] in
-            guard let self else { return }
+            guard let self, epoch == self.connectionEpoch, !Task.isCancelled else { return }
             // Обновление приложения ломает регистрацию демона: подпись ad-hoc
             // меняется при каждой пересборке, и launchd перестаёт его
             // запускать. Чиним молча — человек не должен знать слово cdhash,
             // чтобы пользоваться VPN.
-            if await self.daemon.repairIfStale() {
+            let repaired = await self.daemon.repairIfStale()
+            guard epoch == self.connectionEpoch, !Task.isCancelled else { return }
+            if repaired {
                 self.connectAttemptStatus = "Регистрация демона обновлена, продолжаем…"
             }
             // Демон может быть не просто «не отвечает», а ЗАПРЕЩЁН системой:
@@ -471,7 +473,7 @@ final class MethodController: ObservableObject {
             // Режим полос требует не меньше двух НЕЗАВИСИМЫХ способов пройти.
             // На одной оси он бессмысленен: переключаться там не на что, а
             // лишний контур — лишний источник дребезга.
-            if await self.laneModeAvailable() {
+            if self.laneModeAvailable() {
                 await self.connectWithLanes(epoch: epoch, policy: sessionPolicy)
             } else {
                 await self.connectWithFallback(epoch: epoch, policy: sessionPolicy)
@@ -487,8 +489,10 @@ final class MethodController: ObservableObject {
     func reconnectForPolicy() {
         guard state != .disconnected else { policyPendingRestart = false; return }
         disconnect()
+        let epoch = connectionEpoch
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) { [weak self] in
-            self?.connect()
+            guard let self, epoch == self.connectionEpoch, self.state == .disconnected else { return }
+            self.connect()
         }
     }
 
@@ -529,6 +533,7 @@ final class MethodController: ObservableObject {
     @discardableResult
     private func beginNewEpoch() -> Int {
         connectionEpoch &+= 1
+        reconnectInFlight = false
         connectTask?.cancel(); connectTask = nil
         recoveryTask?.cancel(); recoveryTask = nil
         return connectionEpoch
@@ -679,7 +684,7 @@ final class MethodController: ObservableObject {
     }
 
     /// Хватает ли материала для режима полос.
-    private func laneModeAvailable() async -> Bool {
+    private func laneModeAvailable() -> Bool {
         let usable = storedProfiles.map(\.profile).filter(SubscriptionRefresh.isUsable)
         let axes = Set(usable.map(LaneConfigBuilder.EvasionAxisKey.of))
         return usable.count >= 2 && axes.count >= 2
@@ -718,7 +723,11 @@ final class MethodController: ObservableObject {
             return
         }
 
-        if let ksError = await applyKillSwitch(hosts: plan.hosts) {
+        let ksError = await applyKillSwitch(hosts: plan.hosts)
+        // Пока демон применял правила, пользователь мог отключиться. После
+        // отправки startTunnel проверять поколение уже поздно.
+        guard epoch == connectionEpoch, !Task.isCancelled else { return }
+        if let ksError {
             state = .error(ksError)
             return
         }
@@ -760,6 +769,7 @@ final class MethodController: ObservableObject {
     }
 
     private func connectWithFallback(epoch: Int, policy: LanePolicy) async {
+        guard epoch == connectionEpoch, !Task.isCancelled else { return }
         let candidates = candidateOrder()
         guard !candidates.isEmpty else {
             state = .error("Нет серверов для подключения")
@@ -788,7 +798,9 @@ final class MethodController: ObservableObject {
                 continue
             }
 
-            if let ksError = await applyKillSwitch(hosts: [profile.host]) {
+            let ksError = await applyKillSwitch(hosts: [profile.host])
+            guard epoch == connectionEpoch, !Task.isCancelled else { return }
+            if let ksError {
                 daemonFailure = ksError
                 break
             }
@@ -965,7 +977,7 @@ final class MethodController: ObservableObject {
         let epoch = connectionEpoch
         Task { [weak self] in
             try? await Task.sleep(nanoseconds: 500_000_000)
-            guard let self, epoch == self.connectionEpoch else { return }
+            guard let self, epoch == self.connectionEpoch, self.state == .disconnected else { return }
             self.connect()
         }
     }
@@ -975,10 +987,15 @@ final class MethodController: ObservableObject {
         reconnectInFlight = true
         let epoch = connectionEpoch
         Task { [weak self] in
-            guard let self else { return }
+            guard let self, epoch == self.connectionEpoch else { return }
+            guard self.state == .connected, self.recoveryTask == nil else {
+                self.reconnectInFlight = false
+                return
+            }
             let ok = await self.reconnectTunnelAwait()
+            guard epoch == self.connectionEpoch else { return }
             self.reconnectInFlight = false
-            guard epoch == self.connectionEpoch, self.state == .connected else { return }
+            guard self.state == .connected else { return }
             // Раньше результат не проверялся вовсе: после пробуждения ноутбука
             // ядро могло не подняться, а на экране продолжало гореть «Защищено».
             if !ok { self.beginRecovery(reason: "Туннель не восстановился после пробуждения") }
