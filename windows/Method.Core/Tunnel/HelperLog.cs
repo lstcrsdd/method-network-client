@@ -81,7 +81,8 @@ public sealed partial class HelperLog
     /// у него установлено, а для разбора хватает имени программы.
     /// </summary>
     internal static string Clean(string line) =>
-        WindowsPath().Replace(line, match => System.IO.Path.GetFileName(match.Value));
+        // Лог движка содержит путь Windows и при разборе на другой ОС.
+        WindowsPath().Replace(line, match => System.IO.Path.GetFileName(match.Value.Replace('\\', '/')));
 
     private static void TryWriteFallback(string message)
     {

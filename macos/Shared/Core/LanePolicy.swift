@@ -192,7 +192,8 @@ public struct LanePolicy: Equatable {
         }
     }
 
-    public func validate(availableAxes: Set<LaneConfigBuilder.EvasionAxisKey>) throws {
+    // Нужна и при работе с одним узлом, где нет выбора между транспортами.
+    func validateRouting() throws {
         guard !lanes.isEmpty else { throw ValidationError.emptyLanes }
 
         var seen = Set<String>()
@@ -237,7 +238,10 @@ public struct LanePolicy: Equatable {
                 current = target
             }
         }
+    }
 
+    public func validate(availableAxes: Set<LaneConfigBuilder.EvasionAxisKey>) throws {
+        try validateRouting()
         // Осей должно хватать на требование полосы — иначе «запасной путь»
         // существует только на бумаге.
         for lane in lanes where !lane.allowsDirect {

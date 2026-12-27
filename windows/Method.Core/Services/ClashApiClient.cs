@@ -105,18 +105,21 @@ public sealed class ClashApiClient(HttpClient http, string address, string secre
     /// <para>Пусто — маршрут не ответил в срок. Это не ноль и не «быстро»:
     /// перепутать здесь значит выбрать мёртвый маршрут как лучший.</para>
     /// </summary>
-    public async Task<int?> DelayAsync(string route, CancellationToken ct = default)
+    public Task<int?> DelayAsync(string route, CancellationToken ct = default) =>
+        DelayAsync(route, "https://www.gstatic.com/generate_204", 3000, ct);
+
+    internal async Task<int?> DelayAsync(string route, string target, int timeoutMs, CancellationToken ct)
     {
         try
         {
             var url = $"http://{address}/proxies/{Uri.EscapeDataString(route)}/delay" +
-                      "?timeout=3000&url=https%3A%2F%2Fwww.gstatic.com%2Fgenerate_204";
+                      $"?timeout={timeoutMs}&url={Uri.EscapeDataString(target)}";
 
             using var request = new HttpRequestMessage(HttpMethod.Get, url);
             request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", secret);
 
             using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
-            timeout.CancelAfter(TimeSpan.FromSeconds(6));
+            timeout.CancelAfter(TimeSpan.FromMilliseconds(timeoutMs + 3000));
 
             using var response = await http.SendAsync(request, timeout.Token).ConfigureAwait(false);
             if (!response.IsSuccessStatusCode) return null;

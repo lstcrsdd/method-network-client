@@ -19,4 +19,7 @@
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
   </PropertyGroup>
 
+  <ItemGroup>
+    <InternalsVisibleTo Include="Method.Core.Tests" />
+  </ItemGroup>
 </Project>

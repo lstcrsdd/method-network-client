@@ -58,45 +58,13 @@ public enum SingBoxConfigBuilder {
         return str
     }
 
-    /// Локальный SOCKS/mixed-конфиг для проверки протокола до поднятия системного TUN.
-    /// Используется только кратковременным probe-процессом приложения.
-    public static func buildProbeJSONString(
-        for profile: ServerProfile,
-        listenPort: Int,
-        bindInterface: String?
-    ) throws -> String {
-        var proxy = outbound(for: profile)
-        if let bindInterface, !bindInterface.isEmpty {
-            proxy["bind_interface"] = bindInterface
-        }
-
-        let config: [String: Any] = [
-            "log": ["level": "error", "timestamp": true],
-            "inbounds": [[
-                "type": "mixed",
-                "tag": "probe-in",
-                "listen": "127.0.0.1",
-                "listen_port": listenPort,
-            ]],
-            "outbounds": [proxy],
-            "route": ["final": Tag.proxy],
-        ]
-        let data = try JSONSerialization.data(
-            withJSONObject: config,
-            options: [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
-        )
-        guard let string = String(data: data, encoding: .utf8) else {
-            throw NSError(domain: "SingBoxConfigBuilder", code: 2, userInfo: [
-                NSLocalizedDescriptionKey: "Не удалось сериализовать probe-конфиг",
-            ])
-        }
-        return string
-    }
-
-    public static let defaultOptions = Options(clashSecret: "method-vpn-clash-secret")
-
     /// Конфиг в виде дерева словарей (для тестов и сериализации).
     public static func build(for profile: ServerProfile, options: Options) -> [String: Any] {
+        build(for: profile, options: options, policyRules: nil)
+    }
+
+    static func build(for profile: ServerProfile, options: Options,
+                      policyRules: [[String: Any]]?) -> [String: Any] {
         // Адрес самой ноды разрешается ОТДЕЛЬНЫМ резолвером, мимо туннеля.
         // Иначе получается замыкание: чтобы поднять туннель, надо узнать адрес
         // ноды (у Trojan это домен, а не IP), а чтобы узнать адрес — нужен уже
@@ -109,7 +77,7 @@ public enum SingBoxConfigBuilder {
             "dns": dns(),
             "inbounds": [tunInbound(mtu: options.mtu)],
             "outbounds": [proxy, ["type": "direct", "tag": Tag.direct]],
-            "route": route(for: profile),
+            "route": route(for: profile, policyRules: policyRules),
             "experimental": [
                 "clash_api": [
                     "external_controller": options.clashController,
@@ -121,7 +89,7 @@ public enum SingBoxConfigBuilder {
 
     // MARK: - Теги
 
-    private enum Tag {
+    enum Tag {
         static let proxy = "proxy"
         static let direct = "direct"
         /// Резолвер внутри туннеля — всё, что ядро разрешает само.
@@ -185,32 +153,18 @@ public enum SingBoxConfigBuilder {
         ]
     }
 
-    private static func route(for profile: ServerProfile) -> [String: Any] {
-        [
-            // Инвариант I11. Всё, что ядро разрешает САМО (адреса для direct-outbound,
-            // будущие правила с `action: resolve`), уходит внутрь туннеля.
-            // Было `local` — резолвер 77.88.8.8 без detour: при полностью поднятом
-            // туннеле имена уходили открытым UDP по физическому интерфейсу.
-            // Проверено запуском на 1.13.13: соединение, отправленное правилом в
-            // `direct` по доменному имени, резолвится именно этим резолвером.
-            //
-            // Замыкания не возникает: адрес самой ноды разрешает `domain_resolver`
-            // у proxy-outbound (см. `build`), а не этот резолвер.
-            //
-            // Следствие, о котором надо знать: соединение, отправленное правилом
-            // в `direct` по ДОМЕННОМУ имени (сегодня такое правило ровно одно —
-            // адрес самой ноды), теперь резолвится через туннель. Выбор в пользу
-            // отказа-закрытия: при мёртвом туннеле имя не разрешится вовсе, зато
-            // мимо туннеля не уйдёт ничего. Если когда-нибудь появится правило
-            // «РФ напрямую» с доменами, ему понадобится СВОЙ `domain_resolver` —
-            // иначе список российских сайтов поедет внутрь туннеля, а трафик мимо.
+    private static func route(for profile: ServerProfile, policyRules: [[String: Any]]?) -> [String: Any] {
+        let systemRules: [[String: Any]] = [
+            ["action": "sniff"],
+            ["protocol": "dns", "action": "hijack-dns"],
+            serverDirectRule(host: profile.host),
+        ]
+        let fallback: [[String: Any]] = [["ip_is_private": true, "outbound": Tag.direct]]
+        return [
+            // Разрешение адреса самой ноды задано на proxy. Для остальных
+            // имён сохраняем защищённый DNS и при смене режима подключения.
             "default_domain_resolver": ["server": Tag.remoteDNS],
-            "rules": [
-                ["action": "sniff"],
-                ["protocol": "dns", "action": "hijack-dns"],
-                serverDirectRule(host: profile.host),
-                ["ip_is_private": true, "outbound": Tag.direct],
-            ],
+            "rules": systemRules + (policyRules ?? fallback),
             "final": Tag.proxy,
             "auto_detect_interface": true,
         ]
