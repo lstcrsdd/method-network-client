@@ -142,8 +142,7 @@ public final class MethodVpnService extends VpnService {
                 throw new IllegalStateException("libbox runtime не найден в APK");
             }
             ApiSecret session = new ApiSecret();
-            String config = buildLaneConfigLocked(session);
-            libboxRunner.start(config);
+            libboxRunner.start(buildLaneConfigLocked(session));
             if (destroyed || activeCommand != latestCommand) {
                 stopVpnLocked();
                 return;
@@ -385,7 +384,7 @@ public final class MethodVpnService extends VpnService {
     }
 
     /** Базовый план из Rust. Проверяем локальный API перед передачей в libbox. */
-    private String buildLaneConfigLocked(ApiSecret session) throws Exception {
+    private org.json.JSONObject buildLaneConfigLocked(ApiSecret session) throws Exception {
         if (!MethodCore.isAvailable()) {
             throw new IllegalStateException("общий слой недоступен: библиотека не загрузилась");
         }
@@ -419,14 +418,8 @@ public final class MethodVpnService extends VpnService {
         org.json.JSONObject config = planJson.getJSONObject("config");
         preferred = new PreferredRoutes();
         preferred.configure(config, !selected.isEmpty(), getCacheDir());
-        org.json.JSONArray inputs = config.getJSONArray("inbounds");
-        org.json.JSONObject api = config.getJSONObject("experimental").getJSONObject("clash_api");
-        if (inputs.length() != 1 || !"tun".equals(inputs.getJSONObject(0).getString("type"))
-                || !session.controller.equals(api.getString("external_controller"))
-                || !session.secret.equals(api.getString("secret"))) {
-            throw new IllegalStateException("неверная конфигурация локального API");
-        }
-        return config.toString();
+        session.validate(config);
+        return config;
     }
 
     /**

@@ -50,7 +50,7 @@ final class AppRules {
         return new JSONObject().put("mode", MODE_EXCEPT).put("packages", new JSONArray());
     }
 
-    void apply(String self, AppRouting.Builder builder) throws Exception {
+    AppRouting snapshot() throws Exception {
         JSONObject snapshot = read();
         String mode = snapshot.getString("mode");
         if (!MODE_ONLY.equals(mode) && !MODE_EXCEPT.equals(mode))
@@ -58,7 +58,7 @@ final class AppRules {
         JSONArray array = snapshot.getJSONArray("packages");
         Set<String> selected = new LinkedHashSet<>();
         for (int i = 0; i < array.length(); ++i) selected.add(array.getString(i));
-        AppRouting.apply(MODE_ONLY.equals(mode), selected, self, builder);
+        return new AppRouting(MODE_ONLY.equals(mode), selected);
     }
 
     private JSONObject load() {
