@@ -41,7 +41,10 @@ final class MethodController: ObservableObject {
     @Published private(set) var storedProfiles: [StoredProfile] = []
     @Published private(set) var subscriptions: [Subscription] = []
     @Published private(set) var refreshingSubscriptionIDs: Set<UUID> = []
-    @Published var selectedID: UUID?
+    private static let selectionKey = "selectedProfileID"
+    @Published private(set) var selectedID: UUID? {
+        didSet { UserDefaults.standard.set(selectedID?.uuidString, forKey: Self.selectionKey) }
+    }
 
     @Published private(set) var state: ConnState = .disconnected
     @Published private(set) var isFailingOver = false
@@ -154,7 +157,6 @@ final class MethodController: ObservableObject {
     private static let maxImportLines = 500
     private static let maxPingTargets = 60
     private static let maxPingConcurrency = 8
-    private static let maxProfilesPerSubscription = 500
     /// Секрет берётся из связки ключей и случаен на установку. Константа в
     /// исходниках давала право управлять ядром и читать список соединений
     /// любому процессу под тем же пользователем.
@@ -182,10 +184,11 @@ final class MethodController: ObservableObject {
         // Хранилище — тоже внешние данные: туда могла попасть запись из старой
         // версии, когда порт не проверялся. Чистим на входе, иначе негодный
         // профиль будет ронять запуск снова и снова.
-        let loadedProfiles = ProfileStorage.loadProfiles().filter { Self.isUsable($0.profile) }
+        let loadedProfiles = ProfileStorage.loadProfiles().filter { SubscriptionRefresh.isUsable($0.profile) }
         storedProfiles = loadedProfiles
         subscriptions = ProfileStorage.loadSubscriptions()
-        selectedID = loadedProfiles.first?.id
+        let savedID = UserDefaults.standard.string(forKey: Self.selectionKey).flatMap(UUID.init(uuidString:))
+        selectedID = loadedProfiles.first { $0.id == savedID }?.id ?? loadedProfiles.first?.id
         let storedInterval = UserDefaults.standard.object(forKey: Self.autoRefreshKey) as? Double
         autoRefreshIntervalHours = storedInterval ?? 6
         reconnectManager.onReconnect = { [weak self] in
@@ -269,7 +272,7 @@ final class MethodController: ObservableObject {
             } else {
                 do {
                     let profile = try ShareLinkParser.parse(line)
-                    guard Self.isUsable(profile) else {
+                    guard SubscriptionRefresh.isUsable(profile) else {
                         outcome.errors.append(
                             "строка \(i + 1): недопустимый адрес или порт (\(profile.host):\(profile.port))"
                         )
@@ -285,26 +288,9 @@ final class MethodController: ObservableObject {
         return outcome
     }
 
-    /// Профиль пригоден к использованию.
-    ///
-    /// Порт приходит из чужих рук — из ссылки, из подписки, из JSON панели — и
-    /// нигде по дороге не проверяется на диапазон: `URLComponents` спокойно
-    /// отдаёт `port = 999999`, `Int("999999")` тоже. Дальше по коду такой порт
-    /// превращался в `UInt16` и ронял приложение прямо на старте (пинги
-    /// считаются в `bootstrap()`), причём при каждом запуске — профиль-то
-    /// сохранён. Отсекаем на входе.
-    static func isUsable(_ profile: ServerProfile) -> Bool {
-        guard !profile.host.trimmingCharacters(in: .whitespaces).isEmpty else { return false }
-        // Хост уходит аргументом в /sbin/ping — строка, начинающаяся с дефиса,
-        // была бы разобрана как ключ.
-        guard !profile.host.hasPrefix("-") else { return false }
-        guard profile.port > 0, profile.port <= 65535 else { return false }
-        return true
-    }
-
     @discardableResult
     private func addProfileIfNew(_ profile: ServerProfile, subscriptionID: UUID?) -> Bool {
-        guard Self.isUsable(profile) else { return false }
+        guard SubscriptionRefresh.isUsable(profile) else { return false }
         let dup = storedProfiles.contains { key(for: $0.profile) == key(for: profile) }
         guard !dup else { return false }
         storedProfiles.append(StoredProfile(profile: profile, subscriptionID: subscriptionID))
@@ -339,10 +325,7 @@ final class MethodController: ObservableObject {
         sub.webPageURL = result.webPageURL
         sub.supportURL = result.supportURL
         subscriptions.append(sub)
-        let dropped = mergeSubscriptionProfiles(subscriptionID: sub.id, newProfiles: result.profiles)
-        if dropped > 0, let idx = subscriptions.firstIndex(where: { $0.id == sub.id }) {
-            subscriptions[idx].lastSkippedCount = result.skippedCount + dropped
-        }
+        mergeSubscriptionProfiles(subscriptionID: sub.id, newProfiles: result.profiles)
         ProfileStorage.saveSubscriptions(subscriptions)
     }
 
@@ -378,10 +361,8 @@ final class MethodController: ObservableObject {
             subscriptions[idx].updateIntervalHours = result.updateIntervalHours
             subscriptions[idx].webPageURL = result.webPageURL
             subscriptions[idx].supportURL = result.supportURL
-            let dropped = mergeSubscriptionProfiles(subscriptionID: id, newProfiles: result.profiles)
-            // Отброшенные из-за негодных адресов считаем вместе с теми, что не
-            // разобрал парсер: человек должен видеть, что пришло не всё.
-            subscriptions[idx].lastSkippedCount = result.skippedCount + dropped
+            mergeSubscriptionProfiles(subscriptionID: id, newProfiles: result.profiles)
+            subscriptions[idx].lastSkippedCount = result.skippedCount
         case .failure(let error):
             subscriptions[idx].lastError = error.localizedDescription
         }
@@ -401,31 +382,13 @@ final class MethodController: ObservableObject {
         ProfileStorage.saveProfiles(storedProfiles)
     }
 
-    /// Заменяет профили этой подписки новыми; старается сохранить выбор того же
-    /// логического сервера (совпадение host:port:protocol), т.к. UUID при каждом
-    /// разборе генерируется заново.
-    /// Возвращает число профилей, отброшенных как непригодные.
-    @discardableResult
-    private func mergeSubscriptionProfiles(subscriptionID: UUID, newProfiles: [ServerProfile]) -> Int {
-        let filtered = newProfiles.filter(Self.isUsable)
-        // Предел на подписку. Проверка злыми данными показала: десять тысяч
-        // ссылок разбираются успешно и все попадают в хранилище и в список —
-        // после чего интерфейс можно закрывать.
-        let usable = Array(filtered.prefix(Self.maxProfilesPerSubscription))
-        let dropped = newProfiles.count - usable.count
-        let previousKey = selected.map(key(for:))
-        storedProfiles.removeAll { $0.subscriptionID == subscriptionID }
-        let added = usable.map { StoredProfile(profile: $0, subscriptionID: subscriptionID) }
-        storedProfiles.append(contentsOf: added)
+    private func mergeSubscriptionProfiles(subscriptionID: UUID, newProfiles: [ServerProfile]) {
+        let update = SubscriptionRefresh.replace(in: storedProfiles, subscriptionID: subscriptionID,
+                                                 profiles: newProfiles, selectedID: selectedID)
+        storedProfiles = update.profiles
+        selectedID = update.selectedID
         ProfileStorage.saveProfiles(storedProfiles)
-
-        if let previousKey, let match = added.first(where: { key(for: $0.profile) == previousKey }) {
-            selectedID = match.id
-        } else if selectedID == nil || !storedProfiles.contains(where: { $0.id == selectedID }) {
-            selectedID = storedProfiles.first?.id
-        }
         measurePings()
-        return dropped
     }
 
     private func startAutoRefreshScheduler() {
@@ -611,7 +574,7 @@ final class MethodController: ObservableObject {
                 + "в полосе «\(laneName)». Удалите его — иначе ядро возьмёт первое."
         }
 
-        let axes = Set(storedProfiles.map(\.profile).filter(Self.isUsable)
+        let axes = Set(storedProfiles.map(\.profile).filter(SubscriptionRefresh.isUsable)
             .map(LaneConfigBuilder.EvasionAxisKey.of))
         do {
             try next.validate(availableAxes: axes)
@@ -711,7 +674,7 @@ final class MethodController: ObservableObject {
 
     /// Хватает ли материала для режима полос.
     private func laneModeAvailable() async -> Bool {
-        let usable = storedProfiles.map(\.profile).filter(Self.isUsable)
+        let usable = storedProfiles.map(\.profile).filter(SubscriptionRefresh.isUsable)
         let axes = Set(usable.map(LaneConfigBuilder.EvasionAxisKey.of))
         return usable.count >= 2 && axes.count >= 2
     }
@@ -723,7 +686,7 @@ final class MethodController: ObservableObject {
     /// туннель один, внутри него объявлены все маршруты, сгруппированные по
     /// осям обхода, и смена маршрута — запрос к живому ядру.
     private func connectWithLanes(epoch: Int) async {
-        let usable = storedProfiles.map(\.profile).filter(Self.isUsable)
+        let usable = storedProfiles.map(\.profile).filter(SubscriptionRefresh.isUsable)
         let policy = self.policy
 
         let plan: LaneConfigBuilder.Plan
@@ -885,10 +848,10 @@ final class MethodController: ObservableObject {
         let now = Date()
         func quarantined(_ id: UUID) -> Bool { (failoverCooldown[id] ?? .distantPast) > now }
 
-        let usable = storedProfiles.map(\.profile).filter(Self.isUsable)
+        let usable = storedProfiles.map(\.profile).filter(SubscriptionRefresh.isUsable)
         var seen = Set<UUID>()
         var fresh: [ServerProfile] = []
-        if let first = selected, Self.isUsable(first), !quarantined(first.id) {
+        if let first = selected, SubscriptionRefresh.isUsable(first), !quarantined(first.id) {
             fresh.append(first); seen.insert(first.id)
         }
         fresh.append(contentsOf: usable
@@ -1123,7 +1086,7 @@ final class MethodController: ObservableObject {
     private func nextFailoverCandidate(excluding id: UUID) -> ServerProfile? {
         let now = Date()
         let candidates = storedProfiles.map(\.profile).filter {
-            $0.id != id && Self.isUsable($0) && (failoverCooldown[$0.id].map { $0 < now } ?? true)
+            $0.id != id && SubscriptionRefresh.isUsable($0) && (failoverCooldown[$0.id].map { $0 < now } ?? true)
         }
         return candidates
             .sorted { (pings[$0.id] ?? Int.max) < (pings[$1.id] ?? Int.max) }
@@ -1166,7 +1129,7 @@ final class MethodController: ObservableObject {
         // процесс. И убивал бы при КАЖДОМ запуске, потому что пинги считаются
         // в bootstrap(), а профиль лежит в хранилище.
         let usable: [(UUID, String, UInt16)] = storedProfiles.compactMap { sp in
-            guard Self.isUsable(sp.profile), let port = UInt16(exactly: sp.profile.port) else { return nil }
+            guard SubscriptionRefresh.isUsable(sp.profile), let port = UInt16(exactly: sp.profile.port) else { return nil }
             return (sp.profile.id, sp.profile.host, port)
         }
         // Каждый замер — отдельный процесс /sbin/ping. Подписка на тысячу

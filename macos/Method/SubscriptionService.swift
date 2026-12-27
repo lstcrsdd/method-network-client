@@ -119,6 +119,24 @@ enum SubscriptionService {
         }
         guard 200..<300 ~= http.statusCode else { throw FetchError.network("HTTP \(http.statusCode)") }
 
+        let (profiles, skippedCount) = try parseBody(data)
+        let name = http.value(forHTTPHeaderField: "Content-Disposition").flatMap(extractFilename)
+        let (used, total, expires) = http.value(forHTTPHeaderField: "Subscription-Userinfo")
+            .map(parseUserinfo) ?? (nil, nil, nil)
+        let title = http.value(forHTTPHeaderField: "profile-title").flatMap(decodeHeaderText)
+        let announce = http.value(forHTTPHeaderField: "announce").flatMap(decodeHeaderText)
+        let interval = http.value(forHTTPHeaderField: "profile-update-interval").flatMap(Int.init)
+        let web = http.value(forHTTPHeaderField: "profile-web-page-url").flatMap(safeHTTPURL)
+        let support = (http.value(forHTTPHeaderField: "support-url")
+            ?? http.value(forHTTPHeaderField: "announce-url")).flatMap(safeHTTPURL)
+        return FetchResult(profiles: profiles, suggestedName: title ?? name,
+                            trafficUsed: used, trafficTotal: total, expiresAt: expires,
+                            skippedCount: skippedCount,
+                            title: title, announce: announce, updateIntervalHours: interval,
+                            webPageURL: web, supportURL: support)
+    }
+
+    static func parseBody(_ data: Data) throws -> (profiles: [ServerProfile], skippedCount: Int) {
         var profiles: [ServerProfile] = []
         var providerMessage: String?
         var skippedCount = 0
@@ -152,25 +170,16 @@ enum SubscriptionService {
             if profiles.isEmpty { providerMessage = firstFragmentName(in: text) }
         }
 
-        guard !profiles.isEmpty else {
+        // Если не годится ни один адрес, обновление должно завершиться
+        // ошибкой до замены сохранённых профилей. Ограничиваем нагрузку на UI.
+        let usable = Array(profiles.lazy.filter(SubscriptionRefresh.isUsable).prefix(500))
+        skippedCount += profiles.count - usable.count
+        guard !usable.isEmpty else {
             if let providerMessage { throw FetchError.providerMessage(providerMessage) }
             throw FetchError.empty
         }
 
-        let name = http.value(forHTTPHeaderField: "Content-Disposition").flatMap(extractFilename)
-        let (used, total, expires) = http.value(forHTTPHeaderField: "Subscription-Userinfo")
-            .map(parseUserinfo) ?? (nil, nil, nil)
-        let title = http.value(forHTTPHeaderField: "profile-title").flatMap(decodeHeaderText)
-        let announce = http.value(forHTTPHeaderField: "announce").flatMap(decodeHeaderText)
-        let interval = http.value(forHTTPHeaderField: "profile-update-interval").flatMap(Int.init)
-        let web = http.value(forHTTPHeaderField: "profile-web-page-url").flatMap(safeHTTPURL)
-        let support = (http.value(forHTTPHeaderField: "support-url")
-            ?? http.value(forHTTPHeaderField: "announce-url")).flatMap(safeHTTPURL)
-        return FetchResult(profiles: profiles, suggestedName: title ?? name,
-                            trafficUsed: used, trafficTotal: total, expiresAt: expires,
-                            skippedCount: skippedCount,
-                            title: title, announce: announce, updateIntervalHours: interval,
-                            webPageURL: web, supportURL: support)
+        return (usable, skippedCount)
     }
 
     /// Адрес из заголовка открываем только по http(s). Заголовок приходит с
@@ -241,18 +250,21 @@ enum SubscriptionService {
     private static func vlessProfile(from ob: [String: Any]) -> ServerProfile? {
         guard let server = ob["server"] as? String,
               let port = ob["server_port"] as? Int,
-              let uuid = ob["uuid"] as? String else { return nil }
+              let uuid = ob["uuid"] as? String, !uuid.isEmpty else { return nil }
         let tls = ob["tls"] as? [String: Any]
         let reality = tls?["reality"] as? [String: Any]
         guard let publicKey = reality?["public_key"] as? String, !publicKey.isEmpty else { return nil }
         let utls = tls?["utls"] as? [String: Any]
+        let transport = ob["transport"] as? [String: Any]
+        let service = emptyToNil(transport?["service_name"] as? String)
         let params = ServerProfile.Parameters.VLESSReality(
             uuid: uuid,
-            flow: ob["flow"] as? String,
+            flow: service == nil ? ob["flow"] as? String : nil,
             sni: (tls?["server_name"] as? String) ?? server,
             publicKey: publicKey,
             shortID: (reality?["short_id"] as? String) ?? "",
-            fingerprint: (utls?["fingerprint"] as? String) ?? "chrome"
+            fingerprint: (utls?["fingerprint"] as? String) ?? "chrome",
+            grpcServiceName: service
         )
         return ServerProfile(name: (ob["tag"] as? String) ?? server, protocol: .vlessReality,
                               host: server, port: port, parameters: .vlessReality(params))

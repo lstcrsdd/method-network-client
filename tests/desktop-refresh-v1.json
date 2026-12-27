@@ -1,0 +1,20 @@
+{
+  "before": [
+    "hysteria2://one@same.example:443#First",
+    "hysteria2://two@same.example:443#Second",
+    "trojan://old@solo.example:443?sni=solo.example#Solo",
+    "hysteria2://gone@old.example:443#Removed",
+    "hysteria2://other@solo.example:443#Other",
+    "hysteria2://three@same.example:443#Third"
+  ],
+  "after": [
+    "hysteria2://new@same.example:443#New",
+    "hysteria2://two@same.example:443#Renamed",
+    "trojan://changed@SOLO.example:443?sni=solo.example#Updated",
+    "hysteria2://one@same.example:443#First",
+    "hysteria2://other@solo.example:443#Other",
+    "hysteria2://one@same.example:443#Copy",
+    "hysteria2://gone@old.example:444#DifferentPort"
+  ],
+  "previousIndex": [null, 1, 2, 0, 4, null, null]
+}

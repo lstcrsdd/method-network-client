@@ -107,6 +107,9 @@ public sealed class SubscriptionService(HttpClient http, IDeviceIdentity device)
 
             var (profiles, skipped, providerMessage) = ParseBody(body);
 
+            // Не подменяем рабочую подписку набором негодных адресов.
+            skipped += profiles.RemoveAll(p => p.Port is < 1 or > 65535
+                || string.IsNullOrEmpty(p.Host) || p.Host.StartsWith('-') || p.Host.Any(char.IsWhiteSpace));
             if (profiles.Count == 0)
             {
                 if (providerMessage is not null) throw SubscriptionException.ProviderMessage(providerMessage);
