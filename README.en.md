@@ -107,7 +107,7 @@ That is why failover is invisible: it is a rebinding, not a reconnect.
 
 | Platform | Version in source | Target |
 |---|---|---|
-| [Android](android/) | 1.1.0 | Android 8+, arm64-v8a |
+| [Android](android/) | 1.1.1 | Android 8+, arm64-v8a |
 | [macOS](macos/) | 1.0.1 | macOS 14+, Apple Silicon |
 | [Windows](windows/) | 1.0.7 | Windows 10 1809 or later, x64 |
 

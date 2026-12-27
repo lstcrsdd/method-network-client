@@ -1,5 +1,7 @@
 package network.method.client;
 
+import java.io.File;
+import java.io.IOException;
 import org.json.JSONArray;
 import org.json.JSONObject;
 import java.util.*;
@@ -19,7 +21,8 @@ final class PreferredRoutes {
         return result;
     }
 
-    void configure(JSONArray outs, boolean pinned) throws Exception {
+    void configure(JSONObject config, boolean pinned, File cacheDir) throws Exception {
+        JSONArray outs = config.getJSONArray("outbounds");
         String group = null;
         for (int i = 0; i < outs.length(); i++) {
             JSONObject o = outs.getJSONObject(i);
@@ -36,6 +39,17 @@ final class PreferredRoutes {
             }
         }
         if (group == null) return;
+
+        // libbox включает кэш даже без cache_file. При запуске selector сначала
+        // читает сохранённый резерв и только потом default. После остановки
+        // предыдущего туннеля даём ручному выбору отдельный чистый кэш.
+        // Кэш автовыбора и историю замеров движка не трогаем.
+        File manualCache = new File(cacheDir, "method-manual-selector.db");
+        if (manualCache.exists() && !manualCache.delete())
+            throw new IOException("не удалось сбросить кэш ручного выбора");
+        config.getJSONObject("experimental").put("cache_file", new JSONObject()
+                .put("enabled", true).put("path", manualCache.getAbsolutePath()));
+
         for (int i = 0; i < outs.length(); i++) {
             JSONObject o = outs.getJSONObject(i);
             if (!"selector".equals(o.optString("type")) || !o.optString("tag").startsWith("L.")) continue;

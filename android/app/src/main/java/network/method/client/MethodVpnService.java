@@ -418,7 +418,7 @@ public final class MethodVpnService extends VpnService {
         rememberRoutes(planJson.optJSONObject("routes"));
         org.json.JSONObject config = planJson.getJSONObject("config");
         preferred = new PreferredRoutes();
-        preferred.configure(config.getJSONArray("outbounds"), !selected.isEmpty());
+        preferred.configure(config, !selected.isEmpty(), getCacheDir());
         org.json.JSONArray inputs = config.getJSONArray("inbounds");
         org.json.JSONObject api = config.getJSONObject("experimental").getJSONObject("clash_api");
         if (inputs.length() != 1 || !"tun".equals(inputs.getJSONObject(0).getString("type"))
